@@ -7,7 +7,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import { expose } from '@kbn/core-remote-common';
+import { expose } from '../..';
 import { openIpcSession } from '../ipc_session';
 import type { IpcSession } from '../ipc_session';
 import { SessionTarget } from './session_target';

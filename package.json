@@ -546,6 +546,7 @@
     "@kbn/core-pubsub-server-internal": "workspace:*",
     "@kbn/core-pubsub-server-mocks": "workspace:*",
     "@kbn/core-remote-common": "workspace:*",
+    "@kbn/core-remote-host-server": "workspace:*",
     "@kbn/core-remote-server": "workspace:*",
     "@kbn/core-remote-server-internal": "workspace:*",
     "@kbn/core-rendering-browser": "workspace:*",

@@ -16,6 +16,7 @@ import {
 } from '@kbn/core-remote-server';
 import type { Logger } from '@kbn/logging';
 import { RemoteService } from './remote_service';
+import { createTestHostManager } from './__fixtures__/test_host_manager';
 import { Echo } from './__fixtures__/demo_plugin/server/remote/echo';
 import {
   DemoCatalogToken,
@@ -42,12 +43,12 @@ const createService = () => {
   service.discover([join(__dirname, '__fixtures__/demo_plugin')]);
   service.register({
     id: 'demo',
-    reuse: { maxRuns: 100, maxAgeMs: 60_000 },
     root: DemoRootToken,
     contributions: [DemoStepKind],
     dependencies: [DemoCatalogToken],
   });
   service.bind(EchoToken, () => new Echo());
+  service.setHostManager(createTestHostManager(logger, { maxRuns: 100, maxAgeMs: 60_000 }));
   return service;
 };
 

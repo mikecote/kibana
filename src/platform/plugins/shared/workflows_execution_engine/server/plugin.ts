@@ -299,7 +299,6 @@ export class WorkflowsExecutionEnginePlugin
     if (config.remoteExecution.enabled) {
       core.remote.register({
         id: 'workflows',
-        reuse: this.config.remoteExecution.reuse,
         root: WorkflowExecutorToken,
         contributions: [WorkflowStepKind, WorkflowConnectorKind],
         dependencies: [WorkflowStepCatalogToken],
@@ -357,6 +356,9 @@ export class WorkflowsExecutionEnginePlugin
         timeout: '365d',
         // Retries allow `resolveInterruptedWorkflowRunTask` to fail-fast abandoned executions after interrupt.
         maxAttempts: WORKFLOW_RUN_TASK_MAX_ATTEMPTS,
+        ...(config.remoteExecution.enabled
+          ? { remote: { graphId: 'workflows', reuse: config.remoteExecution.reuse } }
+          : {}),
         createTaskRunner: ({ taskInstance, fakeRequest, signal, setCustomTaskRunEventFields }) => {
           const { workflowRunId, spaceId } = taskInstance.params as StartWorkflowExecutionParams;
           if (!fakeRequest) {
@@ -608,6 +610,9 @@ export class WorkflowsExecutionEnginePlugin
         timeout: '365d',
         // Retries allow `resolveInterruptedWorkflowResumeTask` to fail-fast abandoned executions after interrupt.
         maxAttempts: WORKFLOW_RESUME_TASK_MAX_ATTEMPTS,
+        ...(config.remoteExecution.enabled
+          ? { remote: { graphId: 'workflows', reuse: config.remoteExecution.reuse } }
+          : {}),
         createTaskRunner: ({ taskInstance, fakeRequest, signal, setCustomTaskRunEventFields }) => {
           const { workflowRunId, spaceId } = taskInstance.params as ResumeWorkflowExecutionParams;
           if (!fakeRequest) {
@@ -903,6 +908,9 @@ export class WorkflowsExecutionEnginePlugin
         // The workflow timeout logic defined in workflow execution engine logic is the primary control.
         timeout: '365d',
         maxAttempts: WORKFLOW_SCHEDULED_TASK_MAX_ATTEMPTS,
+        ...(config.remoteExecution.enabled
+          ? { remote: { graphId: 'workflows', reuse: config.remoteExecution.reuse } }
+          : {}),
         createTaskRunner: ({ taskInstance, fakeRequest, signal, setCustomTaskRunEventFields }) => {
           const { workflowId, spaceId } = taskInstance.params as {
             workflowId: string;

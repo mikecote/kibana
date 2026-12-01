@@ -1565,6 +1565,9 @@ importers:
       '@kbn/core-remote-common':
         specifier: workspace:*
         version: link:src/core/packages/remote/common
+      '@kbn/core-remote-host-server':
+        specifier: workspace:*
+        version: link:src/core/packages/remote/host-server
       '@kbn/core-remote-server':
         specifier: workspace:*
         version: link:src/core/packages/remote/server
@@ -7524,6 +7527,8 @@ importers:
   src/core/packages/pubsub/server-mocks: {}
 
   src/core/packages/remote/common: {}
+
+  src/core/packages/remote/host-server: {}
 
   src/core/packages/remote/server: {}
 

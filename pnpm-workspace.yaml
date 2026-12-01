@@ -503,6 +503,7 @@ packages:
   - 'src/core/packages/pubsub/server-internal'
   - 'src/core/packages/pubsub/server-mocks'
   - 'src/core/packages/remote/common'
+  - 'src/core/packages/remote/host-server'
   - 'src/core/packages/remote/server'
   - 'src/core/packages/remote/server-internal'
   - 'src/core/packages/rendering/browser'

@@ -7,7 +7,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import { remotable } from '@kbn/core-remote-common';
+import { remotable } from '../..';
 
 @remotable()
 export class SessionTarget {

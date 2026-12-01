@@ -364,6 +364,24 @@ export const taskDefinitionSchema = schema.object(
         }),
       })
     ),
+
+    /**
+     * Declares this task type as running on a Core `core.remote` graph instead of in this
+     * process. Task Manager owns the host(s) that back `graphId` and gates claiming on one being
+     * free; `reuse` must match across every task type that shares a `graphId`.
+     */
+    remote: schema.maybe(
+      schema.object({
+        graphId: schema.string({ maxLength: 256 }),
+        reuse: schema.maybe(
+          schema.object({
+            maxAgeMs: schema.number({ min: 0 }),
+            maxRuns: schema.number({ min: 1 }),
+            maxRssBytes: schema.maybe(schema.number({ min: 0 })),
+          })
+        ),
+      })
+    ),
   },
   {
     validate({ timeout, priority, cost }) {
@@ -392,7 +410,7 @@ export const taskDefinitionSchema = schema.object(
  */
 export type TaskDefinition = Omit<
   TypeOf<typeof taskDefinitionSchema>,
-  'paramsSchema' | 'taskTypeGroup' | 'runAs'
+  'paramsSchema' | 'taskTypeGroup' | 'runAs' | 'remote'
 > & {
   /**
    * Creates an object that has a run function which performs the task's work,
@@ -409,7 +427,22 @@ export type TaskDefinition = Omit<
   paramsSchema?: ObjectType;
   taskTypeGroup?: TaskTypeGroup;
   runAs?: TaskRunAsDefinition;
+  remote?: TaskRemoteGraphDefinition;
 };
+
+/**
+ * Declares a task type as backed by a Core `core.remote` graph rather than running in-process.
+ */
+export interface TaskRemoteGraphDefinition {
+  /** The `core.remote.register({ id })` graph this task type runs on. */
+  readonly graphId: string;
+  /** Must be identical across every task type sharing `graphId`; enforced at registration. */
+  readonly reuse?: {
+    readonly maxAgeMs: number;
+    readonly maxRuns: number;
+    readonly maxRssBytes?: number;
+  };
+}
 
 /**
  * Lets tasks of a type run as the registering plugin's bound service accounts.

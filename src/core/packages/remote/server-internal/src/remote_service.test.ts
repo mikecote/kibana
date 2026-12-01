@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import type { ScopeLookup } from '@kbn/core-remote-server';
 import type { Logger } from '@kbn/logging';
 import { RemoteService } from './remote_service';
+import { createTestHostManager } from './__fixtures__/test_host_manager';
 import { Echo } from './__fixtures__/demo_plugin/server/remote/echo';
 import { Root } from './__fixtures__/demo_plugin/server/remote/root';
 import {
@@ -47,12 +48,12 @@ function createService(maxRuns = 100): RemoteService {
   service.discover([FIXTURE]);
   service.register({
     id: 'demo',
-    reuse: { maxRuns, maxAgeMs: 60_000 },
     root: DemoRootToken,
     contributions: [DemoStepKind],
     dependencies: [DemoCatalogToken],
   });
   service.bind(EchoToken, () => new Echo());
+  service.setHostManager(createTestHostManager(logger, { maxRuns, maxAgeMs: 60_000 }));
   return service;
 }
 
@@ -62,7 +63,7 @@ describe('RemoteService', () => {
   it('runs the same graph in-process when Core selects that backend', async () => {
     const service = createService();
     await service.start('in_process');
-    const session = await service.whenReady<{
+    const session = await service.lease<{
       run(request: { scopeId: string; steps?: Array<{ type: string }> }): Promise<{
         executor: { isMainThread: boolean };
         coordinator: { isMainThread: boolean; marker: string };
@@ -78,13 +79,14 @@ describe('RemoteService', () => {
     expect(result.coordinator.isMainThread).toBe(true);
     expect(result.coordinator.marker).toBe('coordinator');
     expect(result.outputs[0].marker).toBe('coordinator');
+    await session.release();
     await service.stop();
   });
 
   it('runs the executor on a worker and coordinator capabilities on main', async () => {
     const service = createService();
     await service.start('worker_thread');
-    const session = await service.whenReady<{
+    const session = await service.lease<{
       run(request: { scopeId: string; steps?: Array<{ type: string }> }): Promise<{
         executor: { isMainThread: boolean; threadId: number };
         coordinator: { isMainThread: boolean; marker: string; threadId: number };
@@ -122,6 +124,7 @@ describe('RemoteService', () => {
     expect(ticks).toBeGreaterThan(2);
     await pending;
     session.closeScope(scopeId);
+    await session.release();
     await service.stop();
   });
 
@@ -135,8 +138,9 @@ describe('RemoteService', () => {
       dependencies: [DemoCatalogToken],
     });
     service.bind(EchoToken, () => new Echo());
+    service.setHostManager(createTestHostManager(logger));
     await service.start('in_process');
-    const session = await service.whenReady<{
+    const session = await service.lease<{
       run(request: { scopeId: string; steps?: Array<{ type: string }> }): Promise<{
         outputs: Array<{ marker: string }>;
       }>;
@@ -145,6 +149,7 @@ describe('RemoteService', () => {
     const result = await session.stub.run({ scopeId, steps: [{ type: 'demo.echoStep' }] });
     expect(result.outputs[0].marker).toBe('coordinator');
     session.closeScope(scopeId);
+    await session.release();
     await service.stop();
   });
 });
@@ -194,6 +199,7 @@ it('rejects an unspawned child promptly without waiting for exit and can stop', 
     dependencies: [DemoCatalogToken],
   });
   service.bind(EchoToken, () => new Echo());
+  service.setHostManager(createTestHostManager(logger));
   try {
     await expect(service.start('child_process')).rejects.toThrow('spawn EAGAIN');
     await service.stop();
@@ -219,7 +225,7 @@ it('disposes an active in-process executor before stop resolves', async () => {
   }));
   try {
     await service.start('in_process');
-    const session = await service.whenReady<{ untilDisposed(): Promise<void> }>('demo');
+    const session = await service.lease<{ untilDisposed(): Promise<void> }>('demo');
     const pending = session.stub.untilDisposed().catch(() => {});
     await started.promise;
     await service.stop();
@@ -247,7 +253,7 @@ it('closes both ports when an in-process binding factory throws', async () => {
   service.bindInProcess(DemoValueToken, () => {
     throw new Error('binding failed');
   });
-  const readiness = service.whenReady('demo').catch(() => {});
+  const readiness = service.lease('demo').catch(() => {});
   try {
     const startup = service.start('in_process');
     const closed = channels
@@ -294,7 +300,7 @@ it.each(['closeScope', 'stop', 'close', 'messageerror'] as const)(
     let currentScope = '';
     try {
       await service.start('in_process');
-      const session = await service.whenReady<{ bindingLabel(): Promise<string> }>('demo');
+      const session = await service.lease<{ bindingLabel(): Promise<string> }>('demo');
       for (let index = 0; index < 12; index++) {
         currentScope = session.openScope({});
         await session.stub.bindingLabel();
@@ -489,6 +495,7 @@ it('kills and awaits a child that ignores coordinator disconnect', async () => {
     dependencies: [DemoCatalogToken],
   });
   service.bind(EchoToken, () => new Echo());
+  service.setHostManager(createTestHostManager(logger));
   try {
     await service.start('child_process');
     const started = Date.now();
@@ -540,6 +547,7 @@ it('bounds boot-timeout cleanup of a spawned child ignoring SIGTERM', async () =
     dependencies: [DemoCatalogToken],
   });
   service.bind(EchoToken, () => new Echo());
+  service.setHostManager(createTestHostManager(logger));
   try {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
     const startup = service.start('child_process');
@@ -595,6 +603,7 @@ it('rejects an invalid measurement delay before spawning a child', async () => {
       dependencies: [DemoCatalogToken],
     });
     service.bind(EchoToken, () => new Echo());
+    service.setHostManager(createTestHostManager(logger));
     await expect(service.start('child_process')).rejects.toThrow('KBN_REMOTE_MESSAGE_DELAY_MS');
     expect(spawn).not.toHaveBeenCalled();
     await service.stop();
@@ -647,8 +656,9 @@ it('uses the same declared-needs closure at runtime for a provider-only owner', 
       contributions: [DemoStepKind],
     });
     service.bind(EchoToken, () => new Echo());
+    service.setHostManager(createTestHostManager(logger));
     await service.start('in_process');
-    const session = await service.whenReady<{
+    const session = await service.lease<{
       run(request: {
         scopeId: string;
         steps: Array<{ type: string }>;

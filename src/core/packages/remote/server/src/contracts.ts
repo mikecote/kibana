@@ -8,6 +8,8 @@
  */
 
 import type { ServiceToken } from '@kbn/core-di';
+import type { RemoteWorkerSpec } from '@kbn/core-remote-common';
+import type { RemoteLeaseParent } from './lease_parent_context';
 
 /** Backend selected by Core configuration. Callers register a graph, not a placement. */
 export type RemoteBackend = 'worker_thread' | 'in_process' | 'child_process';
@@ -49,12 +51,6 @@ export interface ScopeLookup {
 
 export interface RemoteRegistration {
   readonly id: string;
-  readonly reuse?: {
-    readonly maxAgeMs: number;
-    readonly maxRuns: number;
-    /** Retire a child process after release above this RSS; shared-process backends do not sample. */
-    readonly maxRssBytes?: number;
-  };
   readonly root: ServiceToken<unknown>;
   readonly contributions: readonly ServiceToken<unknown>[];
   /** Executor providers this graph injects, such as its step catalogue. */
@@ -80,9 +76,97 @@ export interface RemoteLease<T> extends RemoteSession<T> {
 }
 
 /**
+ * A live remote host, however it was spawned. The owner (a `RemoteHostManager`) decides when to
+ * create, reuse, retire or kill one; this is only the handle to an already-launched host.
+ */
+export interface RemoteHostConnection {
+  /** The executor stub, handed to Core so it can build a `RemoteSession` around it. */
+  readonly stub: unknown;
+  /** Fires on exit, crash, kill, or transport loss, whichever comes first. */
+  readonly terminated: AbortSignal;
+  alive(): boolean;
+  /** Graceful shutdown: disconnect/terminate, falling back to a forced kill after a short wait. */
+  close(): Promise<void>;
+  /** Immediate forced termination, for a host that is not responding to `close()`. */
+  kill(reason: Error): Promise<void>;
+  /** Present only where the backend can sample it out-of-band (a separate OS process). */
+  rssBytes?(): Promise<number>;
+}
+
+/**
+ * What to launch for one graph, as decided by Core from its registration and configured backend.
+ * `in_process` has nothing to spawn, so Core supplies the connection itself.
+ */
+export type RemoteHostLaunch =
+  | {
+      readonly backend: 'worker_thread';
+      readonly id: string;
+      readonly entry: string;
+      readonly workerData: RemoteWorkerSpec;
+      /**
+       * Set when `entry` is a prebuilt `graph.mjs` bundle. The thread boots straight from the
+       * bundle, so it gets the graph signature instead of the full spec.
+       */
+      readonly bundled?: { readonly signature: string };
+      readonly gateway: object;
+      readonly maxOldGenerationSizeMb: number;
+    }
+  | {
+      readonly backend: 'child_process';
+      readonly id: string;
+      readonly entry: string;
+      readonly signature: string;
+      readonly gateway: object;
+      readonly maxOldGenerationSizeMb: number;
+    }
+  | {
+      readonly backend: 'in_process';
+      readonly id: string;
+      start(): Promise<RemoteHostConnection>;
+    };
+
+/** Core's side of the seam: what to launch for a graph, and how to wire a launched host back in. */
+export interface RemoteHostGraphs {
+  describe(graphId: string): RemoteHostLaunch;
+  /** Registers a launched connection's scopes with Core and returns the session to lease out. */
+  attach(graphId: string, connection: RemoteHostConnection): RemoteSession<unknown>;
+}
+
+/**
+ * Owns host lifecycle policy for every registered graph: when a host starts, how many run, reuse
+ * and retirement, and killing one that does not respond to cooperative cancellation. Task Manager
+ * implements this and registers it with `RemoteSetup.setHostManager` during its own `setup()`.
+ */
+export interface RemoteHostManager {
+  start(graphIds: readonly string[]): Promise<void>;
+  acquire(
+    graphId: string,
+    options: {
+      settingsKey: string;
+      runId: string;
+      signal?: AbortSignal;
+      parent?: RemoteLeaseParent;
+    }
+  ): Promise<{
+    value: RemoteSession<unknown>;
+    parentToken: object;
+    release(discard?: boolean): Promise<void>;
+  }>;
+  associateScheduledChild(
+    graphId: string,
+    childExecutionId: string,
+    parent: RemoteLeaseParent
+  ): void;
+  reserveScheduledChild(graphId: string, parent: RemoteLeaseParent): string;
+  bindScheduledChild(graphId: string, slot: string, childExecutionId: string): void;
+  releaseScheduledReservation(graphId: string, slot: string): void;
+  stop(): Promise<void>;
+}
+
+/**
  * Public setup contract. `register` declares a graph. `bind` supplies a coordinator-side
- * implementation. `whenReady` resolves after Core has started that graph; plugin `start`
- * must not await it.
+ * implementation. `setHostManager` must be called during `setup()`, before Core starts any graph;
+ * Task Manager is the only expected caller.
  *
  * @public
  */
@@ -91,7 +175,8 @@ export interface RemoteSetup {
   bind(token: ServiceToken<unknown>, factory: (scopes: ScopeLookup) => object): void;
   /** Uses Core-owned clients instead of direct worker clients for an executor capability. */
   bindInProcess(token: ServiceToken<unknown>, factory: (scopes: ScopeLookup) => object): void;
-  whenReady<T>(id: string): Promise<RemoteSession<T>>;
+  /** Registers who spawns and owns hosts. Core's `start()` fails if nothing is registered. */
+  setHostManager(create: (graphs: RemoteHostGraphs) => RemoteHostManager): void;
   /** Acquires exclusive use of a warm graph; changed settings retire the previous host. */
   lease<T>(
     id: string,

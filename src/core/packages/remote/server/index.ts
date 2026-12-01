@@ -16,6 +16,10 @@ export type {
   ScopeLookup,
   RemoteRunState,
   RemoteRunDefinitionFacts,
+  RemoteHostConnection,
+  RemoteHostLaunch,
+  RemoteHostGraphs,
+  RemoteHostManager,
 } from './src/contracts';
 
 export {

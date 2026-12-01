@@ -15,8 +15,8 @@ import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { RpcTarget } from 'capnweb';
 import type { RemoteWorkerSpec } from '@kbn/core-remote-common';
+import { openIpcSession } from '@kbn/core-remote-common';
 import { graphSignature } from '../graph_signature';
-import { openIpcSession } from '../ipc_session';
 
 class IdleGateway extends RpcTarget {
   getCapability(): RpcTarget {

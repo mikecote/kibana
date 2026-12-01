@@ -13,6 +13,12 @@ export { expose, wrapRpcResult } from './src/expose';
 export { recordRemoteHeap } from './src/remote_measurement';
 export { recordSeam } from './src/seam_log';
 export { openPortSession } from './src/message_port_session';
+export { openIpcSession } from './src/ipc_session';
+export type { IpcSession } from './src/ipc_session';
+export { IpcTransport, getIpcMessageDelayMs } from './src/ipc_transport';
+export type { IpcChannel } from './src/ipc_transport';
+export { watchTransport } from './src/watch_transport';
+export type { WatchedTransport } from './src/watch_transport';
 export { isRemotableInstance, remotable } from './src/remotable';
 export { remoteTokenId } from './src/token_id';
 export type {

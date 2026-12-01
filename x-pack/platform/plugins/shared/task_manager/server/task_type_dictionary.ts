@@ -14,6 +14,7 @@ import type {
   TaskCost,
   TaskTypeGroup,
   TaskRunAsDefinition,
+  TaskRemoteGraphDefinition,
 } from './task';
 import { taskDefinitionSchema } from './task';
 import { CONCURRENCY_ALLOW_LIST_BY_TASK_TYPE } from './constants';
@@ -143,6 +144,12 @@ export interface TaskRegisterDefinition {
    * type `task_identity` is reserved for Task Manager.
    */
   runAs?: TaskRunAsDefinition;
+
+  /**
+   * Declares this task type as running on a Core `core.remote` graph; Task Manager spawns and
+   * owns the host(s) for `graphId` and only claims this task type while one is free.
+   */
+  remote?: TaskRemoteGraphDefinition;
 }
 
 /**
@@ -229,6 +236,10 @@ export class TaskTypeDictionary {
           taskDefinitions[taskType].cost
         );
       }
+
+      if (taskDefinitions[taskType].remote) {
+        this.verifySharedRemoteGraphReuse(taskType, taskDefinitions[taskType].remote!);
+      }
     }
 
     try {
@@ -237,6 +248,21 @@ export class TaskTypeDictionary {
       }
     } catch (e) {
       this.logger.error(`Could not sanitize task definitions: ${e.message}`);
+    }
+  }
+
+  /**
+   * Every task type sharing a `remote.graphId` must agree on `reuse`, since it decides the
+   * retirement policy for one pool of hosts that all of them claim against.
+   */
+  private verifySharedRemoteGraphReuse(taskType: string, remote: TaskRemoteGraphDefinition) {
+    for (const [otherTaskType, otherDefinition] of this.definitions.entries()) {
+      if (otherDefinition.remote?.graphId !== remote.graphId) continue;
+      if (JSON.stringify(otherDefinition.remote.reuse) !== JSON.stringify(remote.reuse)) {
+        throw new Error(
+          `Task type "${taskType}" shares remote graph "${remote.graphId}" with "${otherTaskType}" but has a different reuse policy.`
+        );
+      }
     }
   }
 
