@@ -85,9 +85,9 @@ import {
 } from './lib/workflow_task_run_event_fields';
 import { WorkflowsMeteringService } from './metering/metering_service';
 import { CoreDataPlane } from './remote/core_data_plane';
-import { dispatchWorkflow } from './remote/dispatch_workflow';
 import { NativeActions } from './remote/native_actions_api';
 import { NativeChildApi } from './remote/native_child_api';
+import { prepareRemoteRun } from './remote/prepare_remote_run';
 import {
   NativeActionsToken,
   WorkflowChildToken,
@@ -95,16 +95,21 @@ import {
   WorkflowControlToken,
   WorkflowCredentialsToken,
   WorkflowDataPlaneToken,
-  WorkflowExecutorToken,
   WorkflowLogToken,
   WorkflowStepCatalogToken,
   WorkflowStepKind,
   WorkflowStepRunnerToken,
   WorkflowStorageToken,
+  WorkflowTaskRootToken,
 } from './remote/tokens';
 import { WorkflowControl } from './remote/workflow_control';
 import { WorkflowCredentials } from './remote/workflow_credentials';
 import { WorkflowLog } from './remote/workflow_log';
+import {
+  WorkflowRunControl,
+  type WorkflowTaskBody,
+  type WorkflowTaskBodyInput,
+} from './remote/workflow_run_control';
 import { WorkflowStepRunner } from './remote/workflow_step_runner';
 import { WorkflowStorage } from './remote/workflow_storage';
 import { createDataClientBundle, type DataClientBundle } from './repositories/data_access_layer';
@@ -212,6 +217,8 @@ export class WorkflowsExecutionEnginePlugin
     WorkflowsExecutionEnginePluginStart
   >;
   private meteringService?: WorkflowsMeteringService;
+  /** The main-side half of each worker task type, run inside the host's `openRun` and `closeRun`. */
+  private workflowTaskBodies: Record<string, WorkflowTaskBody> = {};
 
   /** Set in start(); used by task runners to pass parent-resume into run/resume without exposing it on the public plugin contract. */
   private internalResumeWorkflowExecutionHandler?: InternalResumeWorkflowExecution;
@@ -299,8 +306,7 @@ export class WorkflowsExecutionEnginePlugin
     if (config.remoteExecution.enabled) {
       core.remote.register({
         id: 'workflows',
-        reuse: this.config.remoteExecution.reuse,
-        root: WorkflowExecutorToken,
+        root: WorkflowTaskRootToken,
         contributions: [WorkflowStepKind, WorkflowConnectorKind],
         dependencies: [WorkflowStepCatalogToken],
       });
@@ -347,6 +353,454 @@ export class WorkflowsExecutionEnginePlugin
       );
     }
 
+    const runWorkflowRunTask = async ({
+      taskInstance,
+      fakeRequest,
+      setCustomTaskRunEventFields,
+      taskAbortController,
+      executeRemote,
+    }: WorkflowTaskBodyInput) => {
+      const { workflowRunId, spaceId } = taskInstance.params as StartWorkflowExecutionParams;
+      // Add queue delay metrics to APM trace for observability
+      const now = Date.now();
+      const scheduledAt = taskInstance.scheduledAt
+        ? new Date(taskInstance.scheduledAt).getTime()
+        : null;
+      const queueDelayMs = scheduledAt ? now - scheduledAt : null;
+
+      const { default: apm } = await import('elastic-apm-node');
+
+      const currentTransaction = apm.currentTransaction;
+      if (currentTransaction) {
+        if (queueDelayMs !== null) {
+          currentTransaction.setLabel('queue_delay_ms', queueDelayMs);
+          currentTransaction.setLabel('queue_delay_seconds', Math.round(queueDelayMs / 1000));
+        }
+        currentTransaction.setLabel('workflow_run_id', workflowRunId);
+        currentTransaction.setLabel('space_id', spaceId);
+      }
+
+      const [coreStart, pluginsStart, workflowsExecutionEngine] = await core.getStartServices();
+      await checkLicense(pluginsStart.licensing);
+
+      const dependencies: ContextDependencies = {
+        runtimeMetadata: coordinatorRuntimeMetadata,
+        ...setupDependencies,
+        coreStart,
+        actions: pluginsStart.actions,
+        taskManager: pluginsStart.taskManager,
+        workflowsExtensions: pluginsStart.workflowsExtensions,
+        config,
+      };
+
+      const { workflowExecutionRepository, stepExecutionRepository } =
+        this.createScopedRepositories();
+
+      const interruptedOutcome = await resolveInterruptedWorkflowRunTask({
+        workflowExecutionRepository,
+        stepExecutionRepository,
+        workflowRunId,
+        spaceId,
+        taskAttempts: taskInstance.attempts,
+        logger,
+      });
+
+      if (interruptedOutcome.action === 'task_complete') {
+        await handlePostExecutionLoop({
+          workflowRunId,
+          spaceId,
+          workflowExecutionRepository,
+          stepExecutionRepository,
+          internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
+          workflowTaskManager: new WorkflowTaskManager(pluginsStart.taskManager),
+          meteringService: this.meteringService,
+          cloudSetup: setupDependencies.cloudSetup,
+          logger,
+        });
+        const outcome = mapInterruptCompleteReasonToOutcome(
+          interruptedOutcome.reason,
+          interruptedOutcome.execution
+        );
+        if (outcome) {
+          stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
+            workflow_execution_id: workflowRunId,
+            workflow_id: interruptedOutcome.execution.workflowId,
+            space_id: spaceId,
+            outcome,
+          });
+        }
+        return;
+      }
+
+      recordRemoteTiming('workflow_task_ready', {
+        executionId: workflowRunId,
+        taskId: taskInstance.id,
+      });
+      recordRemoteTiming('claimed', {
+        executionId: workflowRunId,
+        taskId: taskInstance.id,
+        atEpochMs: taskInstance.startedAt?.getTime(),
+      });
+      try {
+        const result = await runWorkflow({
+          workflowExecutionRepository,
+          stepExecutionRepository,
+          workflowRunId,
+          spaceId,
+          signal: taskAbortController.signal,
+          config,
+          logger,
+          fakeRequest,
+          dependencies,
+          workflowsExecutionEngine,
+          meteringService: this.meteringService,
+          internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
+          executeRemote,
+        });
+        const runResult = result && typeof result === 'object' ? result : undefined;
+
+        // Prefer cancelled when TM aborted the claim so a later stamp does not
+        // overwrite cancel's semantic outcome (shared last-write-wins buffer).
+        if (taskAbortController.signal.aborted) {
+          stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
+            workflow_execution_id: workflowRunId,
+            space_id: spaceId,
+            outcome: 'cancelled',
+          });
+          return;
+        }
+
+        const execution = await getExecutionForTaskRunEvent(
+          workflowExecutionRepository,
+          workflowRunId,
+          spaceId,
+          logger
+        );
+
+        if (runResult?.shouldDeleteTask) {
+          stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
+            workflow_execution_id: workflowRunId,
+            workflow_id: execution?.workflowId,
+            space_id: spaceId,
+            outcome: 'queued_deleted',
+          });
+          return {
+            state: {},
+            shouldDeleteTask: true,
+          };
+        }
+
+        if (execution) {
+          const outcome = mapExecutionStatusToOutcome(execution.status);
+          if (outcome) {
+            stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
+              workflow_execution_id: workflowRunId,
+              workflow_id: execution.workflowId,
+              space_id: spaceId,
+              outcome,
+            });
+          }
+        }
+      } catch (error) {
+        const aborted = taskAbortController.signal.aborted;
+        logWorkflowTaskFailure(logger, error, {
+          taskType: WORKFLOW_RUN_TASK_TYPE,
+          workflowRunId,
+          spaceId,
+          taskId: taskInstance.id,
+          attempt: taskInstance.attempts,
+          maxAttempts: WORKFLOW_RUN_TASK_MAX_ATTEMPTS,
+          aborted,
+        });
+        await resolveExhaustedWorkflowRunTask({
+          workflowExecutionRepository,
+          stepExecutionRepository,
+          workflowRunId,
+          spaceId,
+          taskAttempts: taskInstance.attempts,
+          maxAttempts: WORKFLOW_RUN_TASK_MAX_ATTEMPTS,
+          error,
+          logger,
+        });
+        if (aborted) {
+          stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
+            workflow_execution_id: workflowRunId,
+            space_id: spaceId,
+            outcome: 'cancelled',
+          });
+          throw error;
+        }
+        const execution = await getExecutionForTaskRunEvent(
+          workflowExecutionRepository,
+          workflowRunId,
+          spaceId,
+          logger
+        );
+        const isExhausted = taskInstance.attempts >= WORKFLOW_RUN_TASK_MAX_ATTEMPTS;
+        stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
+          workflow_execution_id: workflowRunId,
+          workflow_id: execution?.workflowId,
+          space_id: spaceId,
+          outcome: isExhausted ? 'interrupted' : 'failed',
+        });
+        throw error;
+      }
+    };
+
+    const runWorkflowResumeTask = async ({
+      taskInstance,
+      fakeRequest,
+      setCustomTaskRunEventFields,
+      taskAbortController,
+      executeRemote,
+    }: WorkflowTaskBodyInput) => {
+      const { workflowRunId, spaceId } = taskInstance.params as ResumeWorkflowExecutionParams;
+      // Add queue delay metrics to APM trace for observability
+      const now = Date.now();
+      const scheduledAt = taskInstance.scheduledAt
+        ? new Date(taskInstance.scheduledAt).getTime()
+        : null;
+      const runAt = taskInstance.runAt ? new Date(taskInstance.runAt).getTime() : null;
+      const queueDelayMs = scheduledAt ? now - scheduledAt : null;
+      const resumeDelayMs = runAt ? now - runAt : null;
+
+      const { default: apm } = await import('elastic-apm-node');
+      const currentTransaction = apm.currentTransaction;
+      if (currentTransaction) {
+        if (queueDelayMs !== null) {
+          currentTransaction.setLabel('queue_delay_ms', queueDelayMs);
+          currentTransaction.setLabel('queue_delay_seconds', Math.round(queueDelayMs / 1000));
+        }
+        if (resumeDelayMs !== null) {
+          currentTransaction.setLabel('resume_delay_ms', resumeDelayMs);
+        }
+        currentTransaction.setLabel('workflow_run_id', workflowRunId);
+        currentTransaction.setLabel('space_id', spaceId);
+      }
+
+      const [coreStart, pluginsStart, workflowsExecutionEngine] = await core.getStartServices();
+      await checkLicense(pluginsStart.licensing);
+
+      const dependencies: ContextDependencies = {
+        runtimeMetadata: coordinatorRuntimeMetadata,
+        ...setupDependencies,
+        coreStart,
+        actions: pluginsStart.actions,
+        taskManager: pluginsStart.taskManager,
+        workflowsExtensions: pluginsStart.workflowsExtensions,
+        config,
+      };
+
+      const { workflowExecutionRepository, stepExecutionRepository } =
+        this.createScopedRepositories();
+
+      if (taskInstance.id !== getWorkflowWakeTaskId(workflowRunId)) {
+        await new WorkflowTaskManager(pluginsStart.taskManager).ensureWakeTask({
+          executionId: workflowRunId,
+          spaceId,
+          fakeRequest,
+          runAt: new Date(Date.now() + WORKFLOW_WAKE_POLL_INTERVAL_MS),
+        });
+      }
+
+      if (taskInstance.id !== getWorkflowImmediateResumeTaskId(workflowRunId)) {
+        const retainedWake = taskInstance.id === getWorkflowWakeTaskId(workflowRunId);
+        let isUserInteractive = false;
+        if (retainedWake) {
+          const execution = await workflowExecutionRepository.getWorkflowExecutionById(
+            workflowRunId,
+            spaceId
+          );
+          if (!execution || isTerminalStatus(execution.status)) {
+            await new WorkflowTaskManager(pluginsStart.taskManager).removeTasksForExecution(
+              workflowRunId,
+              { exceptTaskId: taskInstance.id }
+            );
+            return;
+          }
+          isUserInteractive =
+            execution.context?.pendingInteractiveResume === true &&
+            execution.context?.resumeInput != null;
+        }
+        const accepted = await new WorkflowTaskManager(
+          pluginsStart.taskManager
+        ).tryRunImmediateResume({
+          executionId: workflowRunId,
+          spaceId,
+          fakeRequest,
+          isUserInteractive,
+        });
+        // A request never loads workflow checkpoints or invokes steps. Busy
+        // runners keep their claim; this notification retries durably in TM.
+        if (retainedWake) {
+          // Retention closes the ensure-vs-delete race, including approvals written mid-claim.
+          return {
+            runAt: new Date(Date.now() + (accepted ? WORKFLOW_WAKE_POLL_INTERVAL_MS : 1000)),
+            state: {},
+            priority: getTaskPriority({ isUserInteractive }),
+          };
+        }
+        return accepted ? undefined : { runAt: new Date(Date.now() + 1000), state: {} };
+      }
+
+      const currentExecution = await workflowExecutionRepository.getWorkflowExecutionById(
+        workflowRunId,
+        spaceId
+      );
+      if (currentExecution?.status === ExecutionStatus.RUNNING && taskInstance.attempts === 1) {
+        // The initial run can still be executing (including short in-process
+        // waits). Do not load its mutable checkpoint in a second runner.
+        return { runAt: new Date(Date.now() + 1000), state: {} };
+      }
+
+      const interruptedOutcome = await resolveInterruptedWorkflowResumeTask({
+        workflowExecutionRepository,
+        stepExecutionRepository,
+        workflowRunId,
+        spaceId,
+        taskAttempts: taskInstance.attempts,
+        logger,
+      });
+
+      if (interruptedOutcome.action === 'task_complete') {
+        await handlePostExecutionLoop({
+          workflowRunId,
+          spaceId,
+          workflowExecutionRepository,
+          stepExecutionRepository,
+          internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
+          workflowTaskManager: new WorkflowTaskManager(pluginsStart.taskManager),
+          meteringService: this.meteringService,
+          cloudSetup: setupDependencies.cloudSetup,
+          logger,
+        });
+        const outcome = mapInterruptCompleteReasonToOutcome(
+          interruptedOutcome.reason,
+          interruptedOutcome.execution
+        );
+        if (outcome) {
+          stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
+            workflow_execution_id: workflowRunId,
+            workflow_id: interruptedOutcome.execution.workflowId,
+            space_id: spaceId,
+            outcome,
+          });
+        }
+        return;
+      }
+
+      try {
+        const { retryAt } = await resumeWorkflow({
+          workflowExecutionRepository,
+          stepExecutionRepository,
+          workflowRunId,
+          spaceId,
+          signal: taskAbortController.signal,
+          config,
+          logger,
+          fakeRequest,
+          dependencies,
+          workflowsExecutionEngine,
+          meteringService: this.meteringService,
+          internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
+          executeRemote,
+        });
+        if (retryAt) return { runAt: retryAt, state: {} };
+
+        if (taskAbortController.signal.aborted) {
+          stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
+            workflow_execution_id: workflowRunId,
+            space_id: spaceId,
+            outcome: 'cancelled',
+          });
+          return;
+        }
+
+        const execution = await getExecutionForTaskRunEvent(
+          workflowExecutionRepository,
+          workflowRunId,
+          spaceId,
+          logger
+        );
+        if (execution) {
+          const outcome = mapExecutionStatusToOutcome(execution.status);
+          if (outcome) {
+            stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
+              workflow_execution_id: workflowRunId,
+              workflow_id: execution.workflowId,
+              space_id: spaceId,
+              outcome,
+            });
+          }
+        }
+        if (execution && !isTerminalStatus(execution.status)) {
+          // Recreating the runner on the next wake-up would grant a new API key.
+          return {
+            runAt: new Date(Date.now() + WORKFLOW_PARKED_RUNNER_DELAY_MS),
+            state: {},
+          };
+        }
+      } catch (error) {
+        const aborted = taskAbortController.signal.aborted;
+        logWorkflowTaskFailure(logger, error, {
+          taskType: WORKFLOW_RESUME_TASK_TYPE,
+          workflowRunId,
+          spaceId,
+          taskId: taskInstance.id,
+          attempt: taskInstance.attempts,
+          maxAttempts: WORKFLOW_RESUME_TASK_MAX_ATTEMPTS,
+          aborted,
+        });
+        await resolveExhaustedWorkflowRunTask({
+          workflowExecutionRepository,
+          stepExecutionRepository,
+          workflowRunId,
+          spaceId,
+          taskAttempts: taskInstance.attempts,
+          maxAttempts: WORKFLOW_RESUME_TASK_MAX_ATTEMPTS,
+          error,
+          logger,
+        });
+        if (aborted) {
+          stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
+            workflow_execution_id: workflowRunId,
+            space_id: spaceId,
+            outcome: 'cancelled',
+          });
+          throw error;
+        }
+        const execution = await getExecutionForTaskRunEvent(
+          workflowExecutionRepository,
+          workflowRunId,
+          spaceId,
+          logger
+        );
+        const isExhausted = taskInstance.attempts >= WORKFLOW_RESUME_TASK_MAX_ATTEMPTS;
+        stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
+          workflow_execution_id: workflowRunId,
+          workflow_id: execution?.workflowId,
+          space_id: spaceId,
+          outcome: isExhausted ? 'interrupted' : 'failed',
+        });
+        throw error;
+      }
+    };
+
+    // The same bodies run on main for a run that is not routed to a host, and inside the host's
+    // `openRun` and `closeRun` calls for one that is.
+    this.workflowTaskBodies = {
+      [WORKFLOW_RUN_TASK_TYPE]: ({ signal, ...context }) =>
+        runWorkflowRunTask({
+          ...context,
+          taskAbortController: createWorkflowTaskAbortController(signal),
+        }),
+      [WORKFLOW_RESUME_TASK_TYPE]: ({ signal, ...context }) =>
+        runWorkflowResumeTask({
+          ...context,
+          taskAbortController: createWorkflowTaskAbortController(signal),
+        }),
+    };
+
     plugins.taskManager.registerTaskDefinitions({
       [WORKFLOW_RUN_TASK_TYPE]: {
         title: 'Run Workflow',
@@ -357,6 +811,8 @@ export class WorkflowsExecutionEnginePlugin
         timeout: '365d',
         // Retries allow `resolveInterruptedWorkflowRunTask` to fail-fast abandoned executions after interrupt.
         maxAttempts: WORKFLOW_RUN_TASK_MAX_ATTEMPTS,
+        // Task Manager runs these tasks in a host it owns when remote execution is on.
+        ...(config.remoteExecution.enabled ? { worker: { graphId: 'workflows' } } : {}),
         createTaskRunner: ({ taskInstance, fakeRequest, signal, setCustomTaskRunEventFields }) => {
           const { workflowRunId, spaceId } = taskInstance.params as StartWorkflowExecutionParams;
           if (!fakeRequest) {
@@ -368,217 +824,13 @@ export class WorkflowsExecutionEnginePlugin
           }
           const taskAbortController = createWorkflowTaskAbortController(signal);
           return {
-            run: async () => {
-              // Add queue delay metrics to APM trace for observability
-              const now = Date.now();
-              const scheduledAt = taskInstance.scheduledAt
-                ? new Date(taskInstance.scheduledAt).getTime()
-                : null;
-              const queueDelayMs = scheduledAt ? now - scheduledAt : null;
-
-              const { default: apm } = await import('elastic-apm-node');
-
-              const currentTransaction = apm.currentTransaction;
-              if (currentTransaction) {
-                if (queueDelayMs !== null) {
-                  currentTransaction.setLabel('queue_delay_ms', queueDelayMs);
-                  currentTransaction.setLabel(
-                    'queue_delay_seconds',
-                    Math.round(queueDelayMs / 1000)
-                  );
-                }
-                currentTransaction.setLabel('workflow_run_id', workflowRunId);
-                currentTransaction.setLabel('space_id', spaceId);
-              }
-
-              const [coreStart, pluginsStart, workflowsExecutionEngine] =
-                await core.getStartServices();
-              await checkLicense(pluginsStart.licensing);
-
-              const dependencies: ContextDependencies = {
-                runtimeMetadata: coordinatorRuntimeMetadata,
-                ...setupDependencies,
-                coreStart,
-                actions: pluginsStart.actions,
-                taskManager: pluginsStart.taskManager,
-                workflowsExtensions: pluginsStart.workflowsExtensions,
-                config,
-              };
-
-              const { workflowExecutionRepository, stepExecutionRepository } =
-                this.createScopedRepositories();
-
-              const interruptedOutcome = await resolveInterruptedWorkflowRunTask({
-                workflowExecutionRepository,
-                stepExecutionRepository,
-                workflowRunId,
-                spaceId,
-                taskAttempts: taskInstance.attempts,
-                logger,
-              });
-
-              if (interruptedOutcome.action === 'task_complete') {
-                await handlePostExecutionLoop({
-                  workflowRunId,
-                  spaceId,
-                  workflowExecutionRepository,
-                  stepExecutionRepository,
-                  internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
-                  workflowTaskManager: new WorkflowTaskManager(pluginsStart.taskManager),
-                  meteringService: this.meteringService,
-                  cloudSetup: setupDependencies.cloudSetup,
-                  logger,
-                });
-                const outcome = mapInterruptCompleteReasonToOutcome(
-                  interruptedOutcome.reason,
-                  interruptedOutcome.execution
-                );
-                if (outcome) {
-                  stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
-                    workflow_execution_id: workflowRunId,
-                    workflow_id: interruptedOutcome.execution.workflowId,
-                    space_id: spaceId,
-                    outcome,
-                  });
-                }
-                return;
-              }
-
-              recordRemoteTiming('workflow_task_ready', {
-                executionId: workflowRunId,
-                taskId: taskInstance.id,
-              });
-              recordRemoteTiming('claimed', {
-                executionId: workflowRunId,
-                taskId: taskInstance.id,
-                atEpochMs: taskInstance.startedAt?.getTime(),
-              });
-              try {
-                const result = await runWorkflow({
-                  workflowExecutionRepository,
-                  stepExecutionRepository,
-                  workflowRunId,
-                  spaceId,
-                  signal: taskAbortController.signal,
-                  config,
-                  logger,
-                  fakeRequest,
-                  dependencies,
-                  workflowsExecutionEngine,
-                  meteringService: this.meteringService,
-                  internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
-                  executeRemote: config.remoteExecution.enabled
-                    ? (scopedRequest, workflowSignal, dependencyPlan) =>
-                        dispatchWorkflow({
-                          coreStart,
-                          repositories: { workflowExecutionRepository, stepExecutionRepository },
-                          remote: core.remote,
-                          request: scopedRequest,
-                          dependencyPlan,
-                          signal: workflowSignal,
-                          workflowRunId,
-                          spaceId,
-                          logger,
-                          phase: 'run',
-                          facts: {
-                            kibanaUrl: getKibanaUrl(coreStart, setupDependencies.cloudSetup),
-                            maxResponseSizeBytes: config.maxResponseSize.getValueInBytes(),
-                            evictionMinBytes: config.eviction.minPayloadSize.getValueInBytes(),
-                            hitlExternalResumeEnabled: config.hitlExternalResume.enabled,
-                            maxWorkflowDepth: config.maxWorkflowDepth,
-                          },
-                        })
-                    : undefined,
-                });
-                const runResult = result && typeof result === 'object' ? result : undefined;
-
-                // Prefer cancelled when TM aborted the claim so a later stamp does not
-                // overwrite cancel's semantic outcome (shared last-write-wins buffer).
-                if (taskAbortController.signal.aborted) {
-                  stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
-                    workflow_execution_id: workflowRunId,
-                    space_id: spaceId,
-                    outcome: 'cancelled',
-                  });
-                  return;
-                }
-
-                const execution = await getExecutionForTaskRunEvent(
-                  workflowExecutionRepository,
-                  workflowRunId,
-                  spaceId,
-                  logger
-                );
-
-                if (runResult?.shouldDeleteTask) {
-                  stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
-                    workflow_execution_id: workflowRunId,
-                    workflow_id: execution?.workflowId,
-                    space_id: spaceId,
-                    outcome: 'queued_deleted',
-                  });
-                  return {
-                    state: {},
-                    shouldDeleteTask: true,
-                  };
-                }
-
-                if (execution) {
-                  const outcome = mapExecutionStatusToOutcome(execution.status);
-                  if (outcome) {
-                    stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
-                      workflow_execution_id: workflowRunId,
-                      workflow_id: execution.workflowId,
-                      space_id: spaceId,
-                      outcome,
-                    });
-                  }
-                }
-              } catch (error) {
-                const aborted = taskAbortController.signal.aborted;
-                logWorkflowTaskFailure(logger, error, {
-                  taskType: WORKFLOW_RUN_TASK_TYPE,
-                  workflowRunId,
-                  spaceId,
-                  taskId: taskInstance.id,
-                  attempt: taskInstance.attempts,
-                  maxAttempts: WORKFLOW_RUN_TASK_MAX_ATTEMPTS,
-                  aborted,
-                });
-                await resolveExhaustedWorkflowRunTask({
-                  workflowExecutionRepository,
-                  stepExecutionRepository,
-                  workflowRunId,
-                  spaceId,
-                  taskAttempts: taskInstance.attempts,
-                  maxAttempts: WORKFLOW_RUN_TASK_MAX_ATTEMPTS,
-                  error,
-                  logger,
-                });
-                if (aborted) {
-                  stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
-                    workflow_execution_id: workflowRunId,
-                    space_id: spaceId,
-                    outcome: 'cancelled',
-                  });
-                  throw error;
-                }
-                const execution = await getExecutionForTaskRunEvent(
-                  workflowExecutionRepository,
-                  workflowRunId,
-                  spaceId,
-                  logger
-                );
-                const isExhausted = taskInstance.attempts >= WORKFLOW_RUN_TASK_MAX_ATTEMPTS;
-                stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
-                  workflow_execution_id: workflowRunId,
-                  workflow_id: execution?.workflowId,
-                  space_id: spaceId,
-                  outcome: isExhausted ? 'interrupted' : 'failed',
-                });
-                throw error;
-              }
-            },
+            run: () =>
+              runWorkflowRunTask({
+                taskInstance,
+                fakeRequest,
+                setCustomTaskRunEventFields,
+                taskAbortController,
+              }),
             cancel: async () => {
               // TM logs task-cancel before invoking this handler; this stamp feeds the
               // shared buffer for a subsequent task-run log if run() finishes after abort.
@@ -608,6 +860,7 @@ export class WorkflowsExecutionEnginePlugin
         timeout: '365d',
         // Retries allow `resolveInterruptedWorkflowResumeTask` to fail-fast abandoned executions after interrupt.
         maxAttempts: WORKFLOW_RESUME_TASK_MAX_ATTEMPTS,
+        ...(config.remoteExecution.enabled ? { worker: { graphId: 'workflows' } } : {}),
         createTaskRunner: ({ taskInstance, fakeRequest, signal, setCustomTaskRunEventFields }) => {
           const { workflowRunId, spaceId } = taskInstance.params as ResumeWorkflowExecutionParams;
           if (!fakeRequest) {
@@ -619,267 +872,13 @@ export class WorkflowsExecutionEnginePlugin
           }
           const taskAbortController = createWorkflowTaskAbortController(signal);
           return {
-            run: async () => {
-              // Add queue delay metrics to APM trace for observability
-              const now = Date.now();
-              const scheduledAt = taskInstance.scheduledAt
-                ? new Date(taskInstance.scheduledAt).getTime()
-                : null;
-              const runAt = taskInstance.runAt ? new Date(taskInstance.runAt).getTime() : null;
-              const queueDelayMs = scheduledAt ? now - scheduledAt : null;
-              const resumeDelayMs = runAt ? now - runAt : null;
-
-              const { default: apm } = await import('elastic-apm-node');
-              const currentTransaction = apm.currentTransaction;
-              if (currentTransaction) {
-                if (queueDelayMs !== null) {
-                  currentTransaction.setLabel('queue_delay_ms', queueDelayMs);
-                  currentTransaction.setLabel(
-                    'queue_delay_seconds',
-                    Math.round(queueDelayMs / 1000)
-                  );
-                }
-                if (resumeDelayMs !== null) {
-                  currentTransaction.setLabel('resume_delay_ms', resumeDelayMs);
-                }
-                currentTransaction.setLabel('workflow_run_id', workflowRunId);
-                currentTransaction.setLabel('space_id', spaceId);
-              }
-
-              const [coreStart, pluginsStart, workflowsExecutionEngine] =
-                await core.getStartServices();
-              await checkLicense(pluginsStart.licensing);
-
-              const dependencies: ContextDependencies = {
-                runtimeMetadata: coordinatorRuntimeMetadata,
-                ...setupDependencies,
-                coreStart,
-                actions: pluginsStart.actions,
-                taskManager: pluginsStart.taskManager,
-                workflowsExtensions: pluginsStart.workflowsExtensions,
-                config,
-              };
-
-              const { workflowExecutionRepository, stepExecutionRepository } =
-                this.createScopedRepositories();
-
-              if (taskInstance.id !== getWorkflowWakeTaskId(workflowRunId)) {
-                await new WorkflowTaskManager(pluginsStart.taskManager).ensureWakeTask({
-                  executionId: workflowRunId,
-                  spaceId,
-                  fakeRequest,
-                  runAt: new Date(Date.now() + WORKFLOW_WAKE_POLL_INTERVAL_MS),
-                });
-              }
-
-              if (taskInstance.id !== getWorkflowImmediateResumeTaskId(workflowRunId)) {
-                const retainedWake = taskInstance.id === getWorkflowWakeTaskId(workflowRunId);
-                let isUserInteractive = false;
-                if (retainedWake) {
-                  const execution = await workflowExecutionRepository.getWorkflowExecutionById(
-                    workflowRunId,
-                    spaceId
-                  );
-                  if (!execution || isTerminalStatus(execution.status)) {
-                    await new WorkflowTaskManager(pluginsStart.taskManager).removeTasksForExecution(
-                      workflowRunId,
-                      { exceptTaskId: taskInstance.id }
-                    );
-                    return;
-                  }
-                  isUserInteractive =
-                    execution.context?.pendingInteractiveResume === true &&
-                    execution.context?.resumeInput != null;
-                }
-                const accepted = await new WorkflowTaskManager(
-                  pluginsStart.taskManager
-                ).tryRunImmediateResume({
-                  executionId: workflowRunId,
-                  spaceId,
-                  fakeRequest,
-                  isUserInteractive,
-                });
-                // A request never loads workflow checkpoints or invokes steps. Busy
-                // runners keep their claim; this notification retries durably in TM.
-                if (retainedWake) {
-                  // Retention closes the ensure-vs-delete race, including approvals written mid-claim.
-                  return {
-                    runAt: new Date(
-                      Date.now() + (accepted ? WORKFLOW_WAKE_POLL_INTERVAL_MS : 1000)
-                    ),
-                    state: {},
-                    priority: getTaskPriority({ isUserInteractive }),
-                  };
-                }
-                return accepted ? undefined : { runAt: new Date(Date.now() + 1000), state: {} };
-              }
-
-              const currentExecution = await workflowExecutionRepository.getWorkflowExecutionById(
-                workflowRunId,
-                spaceId
-              );
-              if (
-                currentExecution?.status === ExecutionStatus.RUNNING &&
-                taskInstance.attempts === 1
-              ) {
-                // The initial run can still be executing (including short in-process
-                // waits). Do not load its mutable checkpoint in a second runner.
-                return { runAt: new Date(Date.now() + 1000), state: {} };
-              }
-
-              const interruptedOutcome = await resolveInterruptedWorkflowResumeTask({
-                workflowExecutionRepository,
-                stepExecutionRepository,
-                workflowRunId,
-                spaceId,
-                taskAttempts: taskInstance.attempts,
-                logger,
-              });
-
-              if (interruptedOutcome.action === 'task_complete') {
-                await handlePostExecutionLoop({
-                  workflowRunId,
-                  spaceId,
-                  workflowExecutionRepository,
-                  stepExecutionRepository,
-                  internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
-                  workflowTaskManager: new WorkflowTaskManager(pluginsStart.taskManager),
-                  meteringService: this.meteringService,
-                  cloudSetup: setupDependencies.cloudSetup,
-                  logger,
-                });
-                const outcome = mapInterruptCompleteReasonToOutcome(
-                  interruptedOutcome.reason,
-                  interruptedOutcome.execution
-                );
-                if (outcome) {
-                  stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
-                    workflow_execution_id: workflowRunId,
-                    workflow_id: interruptedOutcome.execution.workflowId,
-                    space_id: spaceId,
-                    outcome,
-                  });
-                }
-                return;
-              }
-
-              try {
-                const { retryAt } = await resumeWorkflow({
-                  workflowExecutionRepository,
-                  stepExecutionRepository,
-                  workflowRunId,
-                  spaceId,
-                  signal: taskAbortController.signal,
-                  config,
-                  logger,
-                  fakeRequest,
-                  dependencies,
-                  workflowsExecutionEngine,
-                  meteringService: this.meteringService,
-                  internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
-                  executeRemote: config.remoteExecution.enabled
-                    ? (scopedRequest, workflowSignal, dependencyPlan) =>
-                        dispatchWorkflow({
-                          coreStart,
-                          repositories: { workflowExecutionRepository, stepExecutionRepository },
-                          remote: core.remote,
-                          request: scopedRequest,
-                          dependencyPlan,
-                          signal: workflowSignal,
-                          workflowRunId,
-                          spaceId,
-                          logger,
-                          phase: 'resume',
-                          facts: {
-                            kibanaUrl: getKibanaUrl(coreStart, setupDependencies.cloudSetup),
-                            maxResponseSizeBytes: config.maxResponseSize.getValueInBytes(),
-                            evictionMinBytes: config.eviction.minPayloadSize.getValueInBytes(),
-                            hitlExternalResumeEnabled: config.hitlExternalResume.enabled,
-                            maxWorkflowDepth: config.maxWorkflowDepth,
-                          },
-                        })
-                    : undefined,
-                });
-                if (retryAt) return { runAt: retryAt, state: {} };
-
-                if (taskAbortController.signal.aborted) {
-                  stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
-                    workflow_execution_id: workflowRunId,
-                    space_id: spaceId,
-                    outcome: 'cancelled',
-                  });
-                  return;
-                }
-
-                const execution = await getExecutionForTaskRunEvent(
-                  workflowExecutionRepository,
-                  workflowRunId,
-                  spaceId,
-                  logger
-                );
-                if (execution) {
-                  const outcome = mapExecutionStatusToOutcome(execution.status);
-                  if (outcome) {
-                    stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
-                      workflow_execution_id: workflowRunId,
-                      workflow_id: execution.workflowId,
-                      space_id: spaceId,
-                      outcome,
-                    });
-                  }
-                }
-                if (execution && !isTerminalStatus(execution.status)) {
-                  // Recreating the runner on the next wake-up would grant a new API key.
-                  return {
-                    runAt: new Date(Date.now() + WORKFLOW_PARKED_RUNNER_DELAY_MS),
-                    state: {},
-                  };
-                }
-              } catch (error) {
-                const aborted = taskAbortController.signal.aborted;
-                logWorkflowTaskFailure(logger, error, {
-                  taskType: WORKFLOW_RESUME_TASK_TYPE,
-                  workflowRunId,
-                  spaceId,
-                  taskId: taskInstance.id,
-                  attempt: taskInstance.attempts,
-                  maxAttempts: WORKFLOW_RESUME_TASK_MAX_ATTEMPTS,
-                  aborted,
-                });
-                await resolveExhaustedWorkflowRunTask({
-                  workflowExecutionRepository,
-                  stepExecutionRepository,
-                  workflowRunId,
-                  spaceId,
-                  taskAttempts: taskInstance.attempts,
-                  maxAttempts: WORKFLOW_RESUME_TASK_MAX_ATTEMPTS,
-                  error,
-                  logger,
-                });
-                if (aborted) {
-                  stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
-                    workflow_execution_id: workflowRunId,
-                    space_id: spaceId,
-                    outcome: 'cancelled',
-                  });
-                  throw error;
-                }
-                const execution = await getExecutionForTaskRunEvent(
-                  workflowExecutionRepository,
-                  workflowRunId,
-                  spaceId,
-                  logger
-                );
-                const isExhausted = taskInstance.attempts >= WORKFLOW_RESUME_TASK_MAX_ATTEMPTS;
-                stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
-                  workflow_execution_id: workflowRunId,
-                  workflow_id: execution?.workflowId,
-                  space_id: spaceId,
-                  outcome: isExhausted ? 'interrupted' : 'failed',
-                });
-                throw error;
-              }
-            },
+            run: () =>
+              runWorkflowResumeTask({
+                taskInstance,
+                fakeRequest,
+                setCustomTaskRunEventFields,
+                taskAbortController,
+              }),
             cancel: async () => {
               // TM logs task-cancel before invoking this handler; this stamp feeds the
               // shared buffer for a subsequent task-run log if run() finishes after abort.
@@ -1219,28 +1218,6 @@ export class WorkflowsExecutionEnginePlugin
                     internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
                     workflowExecutionRepository,
                     stepExecutionRepository,
-                    executeRemote: config.remoteExecution.enabled
-                      ? (scopedRequest, workflowSignal, dependencyPlan) =>
-                          dispatchWorkflow({
-                            coreStart,
-                            repositories: { workflowExecutionRepository, stepExecutionRepository },
-                            remote: core.remote,
-                            request: scopedRequest,
-                            dependencyPlan,
-                            signal: workflowSignal,
-                            workflowRunId: workflowExecution.id,
-                            spaceId: workflowExecution.spaceId,
-                            logger,
-                            phase: 'run',
-                            facts: {
-                              kibanaUrl: getKibanaUrl(coreStart, setupDependencies.cloudSetup),
-                              maxResponseSizeBytes: config.maxResponseSize.getValueInBytes(),
-                              evictionMinBytes: config.eviction.minPayloadSize.getValueInBytes(),
-                              hitlExternalResumeEnabled: config.hitlExternalResume.enabled,
-                              maxWorkflowDepth: config.maxWorkflowDepth,
-                            },
-                          })
-                      : undefined,
                   });
                 } catch (error) {
                   await markScheduledExecutionFailedAfterTaskError({
@@ -1427,8 +1404,30 @@ export class WorkflowsExecutionEnginePlugin
         WorkflowDataPlaneToken,
         (scopes) => new CoreDataPlane(coreStart, scopes)
       );
-      this.coreSetup.remote.bind(WorkflowControlToken, (scopes) => {
+      this.coreSetup.remote.bind(WorkflowControlToken, (scopes, facts) => {
         const storage = storageFactory(scopes);
+        const runControl = new WorkflowRunControl({
+          scopes,
+          facts,
+          logger: this.logger,
+          bodies: this.workflowTaskBodies,
+          prepare: ({ request, workflowRunId, spaceId, dependencyPlan }) =>
+            prepareRemoteRun({
+              coreStart,
+              repositories: { workflowExecutionRepository, stepExecutionRepository },
+              request,
+              workflowRunId,
+              spaceId,
+              dependencyPlan,
+              facts: {
+                kibanaUrl: getKibanaUrl(coreStart, this.setupDependencies?.cloudSetup),
+                maxResponseSizeBytes: this.config.maxResponseSize.getValueInBytes(),
+                evictionMinBytes: this.config.eviction.minPayloadSize.getValueInBytes(),
+                hitlExternalResumeEnabled: this.config.hitlExternalResume.enabled,
+                maxWorkflowDepth: this.config.maxWorkflowDepth,
+              },
+            }),
+        });
         return new WorkflowControl({
           persistence: async () => (this.config.storage.source === 'data_stream' ? storage : null),
           scheduleResume: (...args) => storage.scheduleResume(...args),
@@ -1437,6 +1436,8 @@ export class WorkflowsExecutionEnginePlugin
           initializeLogs: async () => {
             await initializeDataStreamClient(coreStart.dataStreams);
           },
+          openRun: (scopeId) => runControl.openRun(scopeId),
+          closeRun: (scopeId, end) => runControl.closeRun(scopeId, end),
         });
       });
       this.coreSetup.remote.bindInProcess(
@@ -1811,7 +1812,6 @@ export class WorkflowsExecutionEnginePlugin
         if (!this.coreSetup) {
           throw new Error('Core setup not available');
         }
-        const { remote } = this.coreSetup;
         const [, , workflowsExecutionEngine] = await this.coreSetup.getStartServices();
 
         await runWorkflow({
@@ -1827,28 +1827,6 @@ export class WorkflowsExecutionEnginePlugin
           workflowsExecutionEngine,
           meteringService: this.meteringService,
           internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
-          executeRemote: this.config.remoteExecution.enabled
-            ? (scopedRequest, workflowSignal, dependencyPlan) =>
-                dispatchWorkflow({
-                  coreStart,
-                  repositories: { workflowExecutionRepository, stepExecutionRepository },
-                  remote,
-                  request: scopedRequest,
-                  dependencyPlan,
-                  signal: workflowSignal,
-                  workflowRunId: workflowExecution.id,
-                  spaceId: workflowExecution.spaceId,
-                  logger: this.logger,
-                  phase: 'run',
-                  facts: {
-                    kibanaUrl: getKibanaUrl(coreStart, dependencies.cloudSetup),
-                    maxResponseSizeBytes: this.config.maxResponseSize.getValueInBytes(),
-                    evictionMinBytes: this.config.eviction.minPayloadSize.getValueInBytes(),
-                    hitlExternalResumeEnabled: this.config.hitlExternalResume.enabled,
-                    maxWorkflowDepth: this.config.maxWorkflowDepth,
-                  },
-                })
-            : undefined,
         });
       } else {
         // Schedule a task: either we're not in a task, or this is a child execution (must not run inline)

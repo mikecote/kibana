@@ -16,4 +16,5 @@ export type {
   ManagedWorkerRestartOptions,
   ManagedWorkerState,
   ManagedWorkerStatus,
+  ManagedWorkerUsage,
 } from './src/types';

@@ -30,7 +30,7 @@ it('measures the real workflow bundle and bounds the idle host without loading s
       manifests: discoverRemoteManifests(resolve(__dirname, '../../..')),
       graph: {
         id: 'workflows',
-        root: 'workflows.executor',
+        root: 'workflows.taskRoot',
         dependencies: ['workflows.stepCatalog'],
         contributions: ['workflows.step', 'workflows.connector'],
       },
@@ -86,6 +86,7 @@ it('measures the real workflow bundle and bounds the idle host without loading s
       'step_catalog.ts',
       'worker_http_provider.ts',
       'workflow_executor.ts',
+      'workflow_task_root.ts',
     ]);
     for (const sample of clean.samples) {
       expect(sample.memory.gcAvailable).toBe(true);

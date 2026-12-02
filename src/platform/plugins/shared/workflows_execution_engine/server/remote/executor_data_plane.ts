@@ -21,7 +21,6 @@ interface Clients {
 @remotable()
 export class ExecutorDataPlane implements WorkflowDataPlaneApi {
   private readonly clients = new Map<string, Clients>();
-  private activeScopeId?: string;
 
   async open(scopeId: string, credentials?: WorkflowDispatchCredentials): Promise<void> {
     if (!credentials?.internalHeaders.authorization || !credentials.userHeaders.authorization) {
@@ -29,44 +28,34 @@ export class ExecutorDataPlane implements WorkflowDataPlaneApi {
         'Worker dispatch requires separate internal and run-user authorization headers'
       );
     }
-    if (this.activeScopeId !== undefined && process.env.KBN_REMOTE_ALLOW_CONCURRENT_LEASES !== '1')
-      throw new Error('Worker already has an active workflow lease');
-    this.activeScopeId = scopeId;
-    try {
-      const { Client } = await import('@elastic/elasticsearch');
-      this.clients.set(scopeId, {
-        internal: new Client({
-          node: credentials.node,
-          headers: { ...credentials.internalHeaders, 'x-elastic-product-origin': 'kibana' },
-        }),
-        user: new Client({
-          node: credentials.node,
-          headers: { ...credentials.userHeaders, 'x-elastic-product-origin': 'kibana' },
-        }),
-      });
-    } catch (error) {
-      this.activeScopeId = undefined;
-      throw error;
-    }
+    if (this.clients.has(scopeId)) throw new Error('This scope already has open clients');
+    // Runs are keyed by scope, so one host can run several workflows at once.
+    const { Client } = await import('@elastic/elasticsearch');
+    this.clients.set(scopeId, {
+      internal: new Client({
+        node: credentials.node,
+        headers: { ...credentials.internalHeaders, 'x-elastic-product-origin': 'kibana' },
+      }),
+      user: new Client({
+        node: credentials.node,
+        headers: { ...credentials.userHeaders, 'x-elastic-product-origin': 'kibana' },
+      }),
+    });
   }
 
   async close(scopeId: string): Promise<void> {
     const clients = this.clients.get(scopeId);
     if (!clients) return;
     this.clients.delete(scopeId);
-    try {
-      await Promise.all([clients.internal.close(), clients.user.close()]);
-    } finally {
-      if (this.clients.size === 0) {
-        this.activeScopeId = undefined;
-      }
-    }
+    await Promise.all([clients.internal.close(), clients.user.close()]);
   }
 
   internal(scopeId?: string): ElasticsearchClient {
     if (scopeId) return this.get(scopeId).internal;
+    // Without a scope, any run's internal client does: every run on a host shares the internal
+    // identity, which is what the executor's log writes rely on.
     const [clients] = this.clients.values();
-    if (!clients || this.clients.size !== 1) throw new Error('No unique active workflow lease');
+    if (!clients) throw new Error('No active workflow run');
     return clients.internal;
   }
 

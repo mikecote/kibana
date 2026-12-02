@@ -16,6 +16,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
+import { randomUUID } from 'node:crypto';
 import {
   associateRemoteLeaseChild,
   bindRemoteLeaseChild,
@@ -25,16 +26,109 @@ import {
   reserveRemoteLeaseChild,
   runWithCapturedLeaseParent,
   withRemoteLeaseParent,
-} from '@kbn/core-remote-server';
-import type { ScopeLookup } from '@kbn/core-remote-server';
-import { RemoteLeasePool } from './remote_lease_pool';
+  type RemoteLeaseParent,
+} from './lease_parent_context';
+import type { ScopeLookup } from './contracts';
+
+/**
+ * A minimal stand-in for Task Manager's `RemoteLeasePool`: one host per instance, and a nested
+ * instance per nested lease. It exists only to exercise the lease-parent-context protocol
+ * (ancestry, scheduled-child reservation) against something host-shaped.
+ */
+class TestLeasePool<T> {
+  private host?: { value: T; release: () => Promise<void> };
+  private readonly activeLeases = new Map<object, { runId: string }>();
+  private readonly scheduledParents = new Map<string, RemoteLeaseParent>();
+  private readonly nested = new Set<TestLeasePool<T>>();
+
+  constructor(private readonly create: () => Promise<T>) {}
+
+  async acquire(
+    settingsKey: string,
+    signal?: AbortSignal,
+    identity?: { runId: string; parent?: RemoteLeaseParent }
+  ): Promise<{ value: T; parentToken: object; release: (discard?: boolean) => Promise<void> }> {
+    const reservation = identity ? this.scheduledParents.get(identity.runId) : undefined;
+    if (
+      reservation &&
+      identity &&
+      this.activeLeases.has(reservation.token) &&
+      !reservation.signal.aborted
+    ) {
+      return this.acquireNested(identity.runId, reservation);
+    }
+    const parent = identity?.parent;
+    const held = parent?.isActive() ? this.activeLeases.get(parent.token) : undefined;
+    if (held && parent && identity) return this.acquireNested(identity.runId, parent);
+    if (!this.host) this.host = { value: await this.create(), release: async () => {} };
+    const parentToken = {};
+    this.activeLeases.set(parentToken, { runId: identity?.runId ?? 'unknown' });
+    let released = false;
+    return {
+      value: this.host.value,
+      parentToken,
+      release: async () => {
+        if (released) return;
+        released = true;
+        this.activeLeases.delete(parentToken);
+      },
+    };
+  }
+
+  associateScheduledChild(childExecutionId: string, parent: RemoteLeaseParent): void {
+    if (!this.activeLeases.has(parent.token)) return;
+    this.scheduledParents.set(childExecutionId, parent);
+  }
+
+  reserveScheduledChild(parent: RemoteLeaseParent): string {
+    if (!this.activeLeases.has(parent.token)) return '';
+    const slot = `\0${randomUUID()}`;
+    this.scheduledParents.set(slot, parent);
+    return slot;
+  }
+
+  bindScheduledChild(slot: string, childExecutionId: string): void {
+    const reservation = this.scheduledParents.get(slot);
+    if (!reservation) return;
+    this.scheduledParents.delete(slot);
+    this.scheduledParents.set(childExecutionId, reservation);
+  }
+
+  releaseScheduledReservation(slot: string): void {
+    this.scheduledParents.delete(slot);
+  }
+
+  private async acquireNested(runId: string, parent: RemoteLeaseParent) {
+    if (this.scheduledParents.has(runId)) this.scheduledParents.delete(runId);
+    const pool = new TestLeasePool(this.create);
+    this.nested.add(pool);
+    const acquired = await pool.acquire(runId);
+    const parentToken = {};
+    this.activeLeases.set(parentToken, { runId });
+    let released = false;
+    return {
+      value: acquired.value,
+      parentToken,
+      release: async () => {
+        if (released) return;
+        released = true;
+        this.activeLeases.delete(parentToken);
+        await acquired.release();
+        this.nested.delete(pool);
+      },
+    };
+  }
+
+  async stop(): Promise<void> {
+    await Promise.all([...this.nested].map((pool) => pool.stop()));
+    await this.host?.release();
+    this.host = undefined;
+  }
+}
 
 it('invalidates capacity ancestry for background work that outlives its coordinator invocation', async () => {
   let hosts = 0;
-  const pool = new RemoteLeasePool(
-    async () => ({ value: ++hosts, alive: () => true, close: async () => {} }),
-    { maxAgeMs: 60_000, maxRuns: 100 }
-  );
+  const pool = new TestLeasePool(async () => ++hosts);
   const lease = await pool.acquire('', undefined, { runId: 'parent' });
   const controller = new AbortController();
   const scopes: ScopeLookup = {
@@ -80,10 +174,7 @@ it('invalidates capacity ancestry for background work that outlives its coordina
 
 it('grants a scheduled child a distinct host after the scheduling callback returns while the parent lease is held', async () => {
   let hosts = 0;
-  const pool = new RemoteLeasePool(
-    async () => ({ value: ++hosts, alive: () => true, close: async () => {} }),
-    { maxAgeMs: 60_000, maxRuns: 100 }
-  );
+  const pool = new TestLeasePool(async () => ++hosts);
   const lease = await pool.acquire('', undefined, { runId: 'parent' });
   const controller = new AbortController();
   const scopes: ScopeLookup = {
@@ -124,10 +215,7 @@ it('grants a scheduled child a distinct host after the scheduling callback retur
 
 it('reserves a child scheduled after async launch using the captured parent binding', async () => {
   let hosts = 0;
-  const pool = new RemoteLeasePool(
-    async () => ({ value: ++hosts, alive: () => true, close: async () => {} }),
-    { maxAgeMs: 60_000, maxRuns: 100 }
-  );
+  const pool = new TestLeasePool(async () => ++hosts);
   const lease = await pool.acquire('', undefined, { runId: 'parent' });
   const controller = new AbortController();
   const scopes: ScopeLookup = {

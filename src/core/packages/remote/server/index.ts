@@ -8,14 +8,21 @@
  */
 
 export type {
-  RemoteBackend,
-  RemoteLease,
+  RemoteHostMode,
   RemoteRegistration,
   RemoteSession,
   RemoteSetup,
+  ScopeBindingFactory,
+  ScopeFactsWriter,
   ScopeLookup,
   RemoteRunState,
   RemoteRunDefinitionFacts,
+  RemoteHostConnection,
+  RemoteHostExit,
+  RemoteHostLaunch,
+  RemoteHostOptions,
+  RemoteHostUsage,
+  RemoteScopeFacts,
 } from './src/contracts';
 
 export {

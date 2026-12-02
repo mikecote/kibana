@@ -7,6 +7,7 @@
 
 import type { ObjectType } from '@kbn/config-schema';
 import type { Logger } from '@kbn/core/server';
+import type { WorkerTaskDefinition } from '@kbn/task-manager-worker';
 import type {
   TaskDefinition,
   TaskRunCreatorFunction,
@@ -143,6 +144,13 @@ export interface TaskRegisterDefinition {
    * type `task_identity` is reserved for Task Manager.
    */
   runAs?: TaskRunAsDefinition;
+
+  /**
+   * Runs this task type's tasks in a host Task Manager starts, instead of on the main thread.
+   * `createTaskRunner` still serves runs that are not routed to a host. See
+   * `WorkerTaskDefinition` in `@kbn/task-manager-worker`.
+   */
+  worker?: WorkerTaskDefinition;
 }
 
 /**

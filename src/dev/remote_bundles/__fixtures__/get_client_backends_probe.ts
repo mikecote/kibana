@@ -17,6 +17,8 @@ import { createConnection, type ConnectionOptions } from 'mysql2';
 import { createToken } from '@kbn/core-di';
 import type { Logger } from '@kbn/core/server';
 import { RemoteService } from '@kbn/core-remote-server-internal';
+import { startRemoteHost } from '@kbn/core-remote-host-server';
+import type { RemoteHostConnection, RemoteSession } from '@kbn/core-remote-server';
 import { configSchema } from '@kbn/actions-plugin/server/config';
 import { serializeActionsConfiguration } from '@kbn/actions-plugin/server/actions_config';
 import { ClientActions } from './get_client_plugin/server/remote/coordinator_actions';
@@ -116,10 +118,8 @@ const main = async (): Promise<void> => {
     response.writeHead(200, { 'content-type': 'application/json' });
     response.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }));
   });
-  const service = new RemoteService(createLogger(), {
-    maxOldGenerationSizeMb: 256,
-    bundleDirectory: directory,
-  });
+  const service = new RemoteService(createLogger(), { bundleDirectory: directory });
+  let host: RemoteHostConnection | undefined;
   try {
     await Promise.all([
       new Promise<void>((done) => mysql.listen(0, '127.0.0.1', done)),
@@ -182,8 +182,16 @@ const main = async (): Promise<void> => {
     const actions = new ClientActions(prepared, join(directory, 'finalizations.json'));
     const { finalizations } = actions;
     service.bind(createToken('client-proof.actions'), () => actions);
-    await service.start(backend);
-    const session = await service.whenReady<ClientApi>('client-proof');
+    await service.start();
+    const started = await startRemoteHost(
+      service,
+      'client-proof',
+      backend,
+      { maxOldGenerationMb: 256 },
+      createLogger()
+    );
+    host = started.connection;
+    const session = started.session as RemoteSession<ClientApi>;
     await session.stub.warm();
     const outputs = [];
     for (const type of ['mcp', 'mysql'] as const) {
@@ -221,6 +229,7 @@ const main = async (): Promise<void> => {
     }
     process.stdout.write(JSON.stringify(evidence) + '\n');
   } finally {
+    await host?.close();
     await service.stop();
     for (const socket of sockets) socket.destroy();
     http.closeAllConnections();

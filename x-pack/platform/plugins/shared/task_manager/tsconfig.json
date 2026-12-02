@@ -15,6 +15,10 @@
   ],
   "kbn_references": [
     "@kbn/core-remote-common",
+    "@kbn/task-manager-worker",
+    "@kbn/core-remote-server",
+    "@kbn/core-remote-server-internal",
+    "@kbn/core-remote-host-server",
     "@kbn/core",
     "@kbn/tracing-utils",
     "@kbn/usage-collection-plugin",

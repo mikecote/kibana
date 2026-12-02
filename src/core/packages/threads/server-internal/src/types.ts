@@ -79,8 +79,21 @@ export interface ManagedWorkerStatus {
   readonly heapSizeLimit?: number;
 }
 
+export interface ManagedWorkerUsage {
+  /** CPU time of the thread, in microseconds. */
+  readonly cpuUserUs: number;
+  readonly cpuSystemUs: number;
+  readonly heapUsedBytes: number;
+  readonly heapSizeLimitBytes: number;
+}
+
 export interface ManagedWorker {
   start(): void;
+  /**
+   * Reads the live thread's CPU time and heap. Resolves `undefined` while there is no live thread,
+   * so a caller keeps its last reading once the thread has exited.
+   */
+  usage(): Promise<ManagedWorkerUsage | undefined>;
   /** Resolves when the worker reports ready. Rejects if the restart budget is exhausted first. */
   ready(): Promise<void>;
   stop(): Promise<void>;

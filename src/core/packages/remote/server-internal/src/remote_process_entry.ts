@@ -8,10 +8,9 @@
  */
 
 import { parentPort, workerData, type MessagePort } from 'node:worker_threads';
-import { openPortSession, type RemoteWorkerSpec } from '@kbn/core-remote-common';
+import { openIpcSession, openPortSession, type RemoteWorkerSpec } from '@kbn/core-remote-common';
 import { buildExecutor } from './build_executor';
 import { createBridge } from './executor_bridge';
-import { openIpcSession } from './ipc_session';
 import { graphSignature } from './graph_signature';
 
 interface CoordinatorApi {

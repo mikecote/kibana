@@ -19,9 +19,11 @@ import {
   WorkflowLogToken,
   WorkflowStepRunnerToken,
   WorkflowStorageToken,
+  WorkflowTaskRootToken,
 } from './tokens';
 
 export {
+  WorkflowTaskRootToken,
   WorkflowExecutorToken,
   WorkflowLogToken,
   WorkflowStorageToken,
@@ -78,9 +80,15 @@ export const remoteModule: RemoteModule = {
     {
       token: WorkflowExecutorToken,
       placement: 'executor',
-      role: 'root',
       modulePath: require.resolve('./workflow_executor'),
       exportName: 'WorkflowExecutor',
+    },
+    {
+      token: WorkflowTaskRootToken,
+      placement: 'executor',
+      role: 'root',
+      modulePath: require.resolve('./workflow_task_root'),
+      exportName: 'WorkflowTaskRoot',
     },
     {
       token: WorkflowStorageToken,

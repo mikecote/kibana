@@ -7,6 +7,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
+import { getHeapStatistics } from 'node:v8';
 import { RpcTarget } from 'capnweb';
 
 export function createBridge(): {
@@ -21,6 +22,27 @@ export function createBridge(): {
   class Bridge extends RpcTarget {
     residentSetSize(): number {
       return process.memoryUsage.rss();
+    }
+
+    /** CPU, peak RSS and heap of this process, for the launcher's `usage()` read. */
+    usage(): {
+      cpuUserUs: number;
+      cpuSystemUs: number;
+      maxRssBytes: number;
+      rssBytes: number;
+      heapUsedBytes: number;
+      heapSizeLimitBytes: number;
+    } {
+      const { user, system } = process.cpuUsage();
+      return {
+        cpuUserUs: user,
+        cpuSystemUs: system,
+        // `maxRSS` is reported in KiB.
+        maxRssBytes: process.resourceUsage().maxRSS * 1024,
+        rssBytes: process.memoryUsage.rss(),
+        heapUsedBytes: process.memoryUsage().heapUsed,
+        heapSizeLimitBytes: getHeapStatistics().heap_size_limit,
+      };
     }
 
     memoryUsage(): { pid: number; gcAvailable: boolean; usage: NodeJS.MemoryUsage } {

@@ -31,6 +31,14 @@ export class WorkflowControl implements WorkflowControlApi {
     return this.callbacks.executeConnector(...args);
   }
 
+  async openRun(...args: Parameters<WorkflowControlApi['openRun']>) {
+    return this.callbacks.openRun(...args);
+  }
+
+  async closeRun(...args: Parameters<WorkflowControlApi['closeRun']>) {
+    return this.callbacks.closeRun(...args);
+  }
+
   async initializeLogs(): Promise<void> {
     await this.callbacks.initializeLogs();
   }

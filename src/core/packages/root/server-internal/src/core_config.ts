@@ -24,23 +24,6 @@ const coreConfigSchema = schema.object({
    * between our kibana-controller and the Kibana versions.
    */
   enableStripUnknownConfigWorkaround: schema.boolean({ defaultValue: false }),
-  /**
-   * Backend for `core.remote`. Workflows register a graph; they do not choose this value.
-   * `child_process` loads a static placement bundle over fork IPC. `in_process` runs the source
-   * graph over a loopback session without isolating the event loop. `worker_thread` is the original proof backend.
-   */
-  remote: schema.object({
-    backend: schema.oneOf(
-      [
-        schema.literal('worker_thread'),
-        schema.literal('in_process'),
-        schema.literal('child_process'),
-      ],
-      {
-        defaultValue: 'worker_thread',
-      }
-    ),
-  }),
 });
 
 export type CoreConfigType = TypeOf<typeof coreConfigSchema>;

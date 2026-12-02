@@ -364,6 +364,17 @@ export const taskDefinitionSchema = schema.object(
         }),
       })
     ),
+    /**
+     * Runs this task type's tasks in a host that Task Manager starts, instead of on the main
+     * thread. `createTaskRunner` still serves runs that are not routed to a host. See
+     * `WorkerTaskDefinition` in `@kbn/task-manager-worker`.
+     */
+    worker: schema.maybe(
+      schema.object({
+        graphId: schema.string({ maxLength: 256 }),
+        tasksPerHost: schema.maybe(schema.number({ min: 1 })),
+      })
+    ),
   },
   {
     validate({ timeout, priority, cost }) {

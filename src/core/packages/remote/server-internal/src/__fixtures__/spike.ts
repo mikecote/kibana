@@ -14,7 +14,7 @@ import { once } from 'node:events';
 import { performance } from 'node:perf_hooks';
 import { Container, inject, injectable } from 'inversify';
 import { RpcTarget } from 'capnweb';
-import { openIpcSession } from '../ipc_session';
+import { openIpcSession } from '@kbn/core-remote-common';
 import { Greeting, GreetingToken } from './spike_greeting';
 
 @injectable()

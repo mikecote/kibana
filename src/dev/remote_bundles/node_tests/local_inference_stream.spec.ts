@@ -14,6 +14,8 @@ import { join, resolve } from 'node:path';
 import { createToken } from '@kbn/core-di';
 import { loggingSystemMock } from '@kbn/core-logging-server-mocks';
 import { RemoteService } from '@kbn/core-remote-server-internal';
+import { startRemoteHost } from '@kbn/core-remote-host-server';
+import type { RemoteSession } from '@kbn/core-remote-server';
 import type { NativeActionsApi } from '@kbn/actions-plugin/server/remote/types';
 import { configSchema } from '@kbn/actions-plugin/server/config';
 import { serializeActionsConfiguration } from '@kbn/actions-plugin/server/actions_config';
@@ -34,10 +36,8 @@ it.each(['in_process', 'child_process'] as const)(
   async (backend) => {
     const directory = mkdtempSync(join(tmpdir(), 'local-inference-stream-'));
     const plugin = resolve(__dirname, '../__fixtures__/local_inference');
-    const service = new RemoteService(loggingSystemMock.createLogger(), {
-      maxOldGenerationSizeMb: 256,
-      bundleDirectory: directory,
-    });
+    const logger = loggingSystemMock.createLogger();
+    const service = new RemoteService(logger, { bundleDirectory: directory });
     const streams: boolean[] = [];
     const fake = createServer(async (request, response) => {
       let text = '';
@@ -102,10 +102,17 @@ it.each(['in_process', 'child_process'] as const)(
         }),
       };
       service.bind(createToken('actions.native'), () => new ScopedActions(actions));
-      await service.start(backend);
-      const lease = await service.lease<{
+      await service.start();
+      const started = await startRemoteHost(
+        service,
+        'stream',
+        backend,
+        { maxOldGenerationMb: 256 },
+        logger
+      );
+      const lease = started.session as RemoteSession<{
         run(scope: string, node: string): Promise<{ content: string; pid: number }>;
-      }>('stream');
+      }>;
       const scope = lease.openScope({});
       const result = await lease.stub.run(scope, node);
       expect(result.content).toBe('live-native-marker');
@@ -119,7 +126,7 @@ it.each(['in_process', 'child_process'] as const)(
           completion_tokens: expect.any(Number),
         })
       );
-      await lease.release();
+      await started.connection.close();
     } finally {
       await service.stop();
       fake.closeAllConnections();

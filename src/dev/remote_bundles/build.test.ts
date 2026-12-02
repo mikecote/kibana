@@ -16,7 +16,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { build } from 'esbuild';
 import { verifyRemoteSourceDigest } from '@kbn/core-remote-common';
 import { graphSignature } from '@kbn/core-remote-server-internal/src/graph_signature';
-import { openIpcSession } from '@kbn/core-remote-server-internal/src/ipc_session';
+import { openIpcSession } from '@kbn/core-remote-common';
 import { buildRemoteBundle } from './build';
 
 const manifest = resolve(

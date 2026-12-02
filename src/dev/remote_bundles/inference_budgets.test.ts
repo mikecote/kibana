@@ -24,7 +24,7 @@ it.each([false, true])(
         manifests: discoverRemoteManifests(resolve(__dirname, '../../..')),
         graph: {
           id: 'workflows',
-          root: 'workflows.executor',
+          root: 'workflows.taskRoot',
           dependencies: ['workflows.stepCatalog'],
           contributions: ['workflows.step', 'workflows.connector'],
         },

@@ -15,6 +15,7 @@ import type {
   ManagedWorkerOptions,
   ManagedWorkerState,
   ManagedWorkerStatus,
+  ManagedWorkerUsage,
 } from './types';
 
 const BOOTSTRAP_PATH = require.resolve('./worker_bootstrap');
@@ -97,6 +98,23 @@ class ManagedWorkerHandle<TData> implements ManagedWorker {
       this.stopping = undefined;
     });
     return this.stopping;
+  }
+
+  public async usage(): Promise<ManagedWorkerUsage | undefined> {
+    const { worker } = this;
+    if (!worker) return undefined;
+    try {
+      const [cpu, heap] = await Promise.all([worker.cpuUsage(), worker.getHeapStatistics()]);
+      return {
+        cpuUserUs: cpu.user,
+        cpuSystemUs: cpu.system,
+        heapUsedBytes: heap.used_heap_size,
+        heapSizeLimitBytes: heap.heap_size_limit,
+      };
+    } catch {
+      // The thread exited between the check and the read.
+      return undefined;
+    }
   }
 
   public status(): ManagedWorkerStatus {

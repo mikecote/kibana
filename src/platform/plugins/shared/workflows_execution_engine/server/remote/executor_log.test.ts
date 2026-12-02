@@ -21,6 +21,8 @@ const setup = () => {
     info: jest.fn(),
     scheduleResume: jest.fn(),
     executeConnector: jest.fn(),
+    openRun: jest.fn(),
+    closeRun: jest.fn(),
   };
   const data: WorkflowDataPlaneApi = {
     open: jest.fn(),

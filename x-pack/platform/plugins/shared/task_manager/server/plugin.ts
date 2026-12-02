@@ -27,6 +27,7 @@ import type { EncryptedSavedObjectsClient } from '@kbn/encrypted-saved-objects-s
 import type { LicensingPluginStart } from '@kbn/licensing-plugin/server';
 import type { PublicMethodsOf } from '@kbn/utility-types';
 import type { InvalidateAPIKeysParams } from '@kbn/security-plugin-types-server';
+import { TaskRunHostToken } from '@kbn/task-manager-worker';
 import {
   registerDeleteInactiveNodesTaskDefinition,
   scheduleDeleteInactiveNodesTaskDefinition,
@@ -34,7 +35,11 @@ import {
 import { KibanaDiscoveryService } from './kibana_discovery_service';
 import { TaskExecutionControlService } from './execution_control';
 import { TaskPollingLifecycle } from './polling_lifecycle';
-import type { TaskManagerConfig } from './config';
+import { TaskRunHost } from './remote/task_run_host';
+import { TaskHosts } from './task_hosts/task_hosts';
+import { WorkerTaskRunner } from './task_running/worker_task_runner';
+import type { WorkerTaskRunnerFactory } from './task_running/worker_task_runner';
+import { resolveTaskExecutionConfig, type TaskManagerConfig } from './config';
 import type { Middleware } from './lib/middleware';
 import { createInitialMiddleware, addMiddlewareToChain } from './lib/middleware';
 import { removeIfExists } from './lib/remove_if_exists';
@@ -180,6 +185,7 @@ export class TaskManagerPlugin
   private startContract?: TaskManagerStartContract;
   private enrichFakeRequest?: FakeRequestEnricher;
   private claimNudgeService?: TaskManagerClaimNudgeService;
+  private taskHosts?: TaskHosts;
 
   constructor(private readonly initContext: PluginInitializerContext) {
     this.initContext = initContext;
@@ -231,6 +237,15 @@ export class TaskManagerPlugin
       });
 
     setupSavedObjects(core.savedObjects);
+
+    // Worker tasks run in hosts that Task Manager starts. Core describes the graphs and holds the
+    // main end of each session; this is the capability every worker task can call back to.
+    this.taskHosts = new TaskHosts(
+      core.remote,
+      resolveTaskExecutionConfig(this.config),
+      this.logger.get('task_hosts')
+    );
+    core.remote.bind(TaskRunHostToken, (scopes) => new TaskRunHost(scopes));
 
     this.taskManagerId = this.initContext.env.instanceUuid;
 
@@ -500,7 +515,15 @@ export class TaskManagerPlugin
         eventLogger: this.taskEventLogger!,
         enrichFakeRequest,
         claimNudgeService: this.claimNudgeService,
+        createWorkerTaskRunner: this.createWorkerTaskRunner(),
       });
+      this.taskHosts?.start([
+        ...new Set(
+          this.definitions
+            .getAllDefinitions()
+            .flatMap((definition) => (definition.worker ? [definition.worker.graphId] : []))
+        ),
+      ]);
     }
 
     createMonitoringStats({
@@ -579,6 +602,19 @@ export class TaskManagerPlugin
     return this.startContract;
   }
 
+  private createWorkerTaskRunner(): WorkerTaskRunnerFactory | undefined {
+    const hosts = this.taskHosts;
+    if (!hosts) return undefined;
+    return ({ worker, ...context }) =>
+      new WorkerTaskRunner({
+        ...context,
+        hosts,
+        logger: this.logger.get('worker_task'),
+        graphId: worker.graphId,
+        tasksPerHost: worker.tasksPerHost,
+      });
+  }
+
   public async stop() {
     this.licenseSubscriber?.cleanup();
     this.claimNudgeService?.stop();
@@ -598,5 +634,8 @@ export class TaskManagerPlugin
         this.logger.error(`Deleting current node has failed. error: ${e.message}`);
       }
     }
+
+    // Kill every host last, so polling has stopped and no new run can take one.
+    await this.taskHosts?.stop();
   }
 }

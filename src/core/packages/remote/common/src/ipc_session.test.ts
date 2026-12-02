@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildSync } from 'esbuild';
-import { expose } from '@kbn/core-remote-common';
+import { expose } from '..';
 import { openIpcSession } from './ipc_session';
 import { SessionTarget } from './__fixtures__/session_target';
 

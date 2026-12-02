@@ -51,6 +51,8 @@ it('lazily reuses the coordinator DAL capability for data streams over loopback'
     persistence,
     initializeLogs: jest.fn(),
     info: jest.fn(),
+    openRun: jest.fn(),
+    closeRun: jest.fn(),
   });
   const { port1, port2 } = new MessageChannel();
   const client = openPortSession<WorkflowControlApi>(port1, {});
