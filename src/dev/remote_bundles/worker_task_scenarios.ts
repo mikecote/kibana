@@ -334,6 +334,23 @@ const runToEnd = async (workflowId: string, timeoutMs = 120_000) => {
   return { ...run, doc, wallMs: performance.now() - run.t0 };
 };
 
+/**
+ * How long after the execution started its first step started. The execution starts on main, so
+ * this is what getting the run into its host and the engine loop going cost.
+ */
+const firstStepMs = async (executionId: string, startedAt?: string) => {
+  await api(`${es}/.workflows-step-executions*/_refresh`, undefined, 'POST').catch(() => undefined);
+  const steps = await api<{ hits: { hits: Array<{ _source: { startedAt?: string } }> } }>(
+    `${es}/.workflows-step-executions*/_search`,
+    { size: 50, query: { term: { workflowRunId: executionId } } }
+  );
+  const starts = steps.hits.hits
+    .map((hit) => Date.parse(hit._source.startedAt ?? ''))
+    .filter(Number.isFinite);
+  if (!starts.length || !startedAt) return null;
+  return Math.min(...starts) - Date.parse(startedAt);
+};
+
 /** The `task-run` or `task-cancel` event a run left in the event log. Events are written in batches. */
 const taskEvents = async (
   executionId: string,
@@ -443,8 +460,17 @@ const scenario2: Scenario = async (ctx) => {
     const id = await trivial('s2-off');
     await runToEnd(id);
     const runs = [];
-    for (let i = 0; i < 5; i++) runs.push((await runToEnd(id)).wallMs);
-    rows['flag off, on main'] = { wallMs: median(runs), runs: runs.map((n) => +n.toFixed(0)) };
+    const firsts: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      const run = await runToEnd(id);
+      runs.push(run.wallMs);
+      firsts.push((await firstStepMs(run.executionId, run.doc.startedAt)) ?? -1);
+    }
+    rows['flag off, on main'] = {
+      wallMs: median(runs),
+      firstStepAfterStartMs: median(firsts),
+      runs: runs.map((n) => +n.toFixed(0)),
+    };
     await k.stop();
   }
   for (const mode of ['in_process', ...MODES] as Mode[]) {
@@ -454,15 +480,18 @@ const scenario2: Scenario = async (ctx) => {
       await runToEnd(id);
       const walls: number[] = [];
       const spawns: number[] = [];
+      const firsts: number[] = [];
       for (let i = 0; i < 5; i++) {
         const run = await runToEnd(id);
         walls.push(run.wallMs);
+        firsts.push((await firstStepMs(run.executionId, run.doc.startedAt)) ?? -1);
         const [event] = await taskEvents(run.executionId, 'task-run');
         if (workerFields(event)?.host_origin === 'cold' || mode === 'in_process')
           spawns.push(workerFields(event)?.host_spawn_ms ?? 0);
       }
       rows[`${mode}, no warm host`] = {
         wallMs: median(walls),
+        firstStepAfterStartMs: median(firsts),
         hostSpawnMs: median(spawns),
         runs: walls.map((n) => +n.toFixed(0)),
       };
@@ -480,19 +509,27 @@ const scenario2: Scenario = async (ctx) => {
       await delay(8000);
       const first = await runToEnd(id);
       const [firstEvent] = await taskEvents(first.executionId, 'task-run');
+      const firstStep = await firstStepMs(first.executionId, first.doc.startedAt);
       const reused: number[] = [];
+      const reusedFirst: number[] = [];
+      const origins: string[] = [];
       for (let i = 0; i < 5; i++) {
         const run = await runToEnd(id);
         const [event] = await taskEvents(run.executionId, 'task-run');
         assert(workerFields(event), 'no worker fields');
+        origins.push(workerFields(event).host_origin);
         reused.push(run.wallMs);
+        reusedFirst.push((await firstStepMs(run.executionId, run.doc.startedAt)) ?? -1);
       }
       rows[`${mode}, fresh warm host`] = {
         wallMs: +first.wallMs.toFixed(0),
+        firstStepAfterStartMs: firstStep,
         hostOrigin: workerFields(firstEvent)?.host_origin,
       };
       rows[`${mode}, reused host (max_runs_per_host 100)`] = {
         wallMs: median(reused),
+        firstStepAfterStartMs: median(reusedFirst),
+        hostOrigins: origins,
         runs: reused.map((n) => +n.toFixed(0)),
       };
       await k.stop();
@@ -760,20 +797,44 @@ const scenario11: Scenario = async (ctx) => {
     await delay(1500);
     const neighbours = await Promise.all(quiet.map((id) => runToEnd(id, 180_000)));
     const spinnerInterim = await execution(spinRun.executionId);
-    // Task Manager cancels the busy run. It shares the host, so only `cancelTask` is available.
-    await triggerTaskManagerCancel(spinRun.executionId);
-    await delay(25_000);
-    const afterCancel = await execution(spinRun.executionId);
     const spinnerFinal = await waitFinal(spinRun.executionId, 60_000);
+    // Phase 2: Task Manager cancels a busy run that shares its host. With other runs on the host
+    // only `cancelTask` is available, and a synchronous loop never reaches the engine's next check.
+    // Run alone on its host, the run would be killed instead.
+    const holders = await Promise.all(
+      [0, 1, 2].map((i) =>
+        install(`s11-hold-${i}`, [bench('hold', { op: 'alloc', sizeMb: 5, holdMs: 100_000 })])
+      )
+    );
+    const held = await Promise.all(holders.map((id) => start(id)));
+    await delay(5000);
+    const long = await install('s11-spin-long', [
+      bench('spin', { op: 'spin', durationMs: 90_000 }),
+    ]);
+    const longRun = await start(long);
+    await delay(3000);
+    await triggerTaskManagerCancel(longRun.executionId);
+    const cancelAt = performance.now();
+    await delay(75_000);
+    const afterCancel = await execution(longRun.executionId);
+    const holdersMidway = await Promise.all(held.map((run) => execution(run.executionId)));
+    const longFinal = await waitFinal(longRun.executionId, 90_000);
+    const holdersFinal = await Promise.all(held.map((run) => waitFinal(run.executionId, 120_000)));
     rows[mode] = {
       neighboursAloneMedianMs: median(control.map((run) => run.wallMs)),
       neighboursWithSpinnerMedianMs: median(neighbours.map((run) => run.wallMs)),
       neighboursWithSpinnerMaxMs: Math.max(...neighbours.map((run) => Math.round(run.wallMs))),
       neighbourStatuses: neighbours.map((run) => run.doc.status),
       busyRunStatusWhileNeighboursRan: spinnerInterim?.status,
-      busyRunStatus25sAfterCancel: afterCancel?.status,
       busyRunFinal: spinnerFinal.doc.status,
-      busyRunEndedAfterMs: Math.round(spinnerFinal.waitedMs),
+      cancelOfBusySharedRun: {
+        spinMs: 90_000,
+        statusAbout75sAfterCancelRequest: afterCancel?.status,
+        neighbourStatusesAbout75s: holdersMidway.map((doc) => doc?.status),
+        finalStatus: longFinal.doc.status,
+        neighbourFinalStatuses: holdersFinal.map((run) => run.doc.status),
+        endedAfterCancelRequestMs: Math.round(performance.now() - cancelAt),
+      },
     };
     await k.stop();
   }

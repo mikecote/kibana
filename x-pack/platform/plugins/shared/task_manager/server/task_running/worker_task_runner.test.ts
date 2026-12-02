@@ -412,6 +412,25 @@ describe('WorkerTaskRunner', () => {
       }
     });
 
+    it('reuses the warm host, without replacing it, when a host serves more than one run', async () => {
+      const t = await setup('worker_thread', { warm_hosts: 1, max_runs_per_host: 100 });
+      try {
+        t.hosts.start(['fixture']);
+        await waitFor(() => t.hosts.snapshot().length === 1);
+        const [warm] = t.hosts.snapshot();
+        for (let i = 0; i < 3; i++) await t.runnerFor('ok').run();
+        // One host served every run. A replacement would have made the used host the spare.
+        expect(t.hosts.snapshot()).toEqual([
+          expect.objectContaining({ hostId: warm.hostId, served: 3, active: 0 }),
+        ]);
+        expect(t.taskRunEvents().map((event) => event.kibana.task.data.worker.host_origin)).toEqual(
+          ['warm', 'reused', 'reused']
+        );
+      } finally {
+        await t.stop();
+      }
+    });
+
     it('settles back to warm_hosts idle hosts once concurrent runs are over', async () => {
       const t = await setup('worker_thread', { warm_hosts: 1 });
       try {

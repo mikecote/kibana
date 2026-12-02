@@ -144,8 +144,12 @@ export class TaskHosts {
     const found = this.findRoom(graphId, taskType, limit);
     if (found) {
       const lease = this.take(found.host, taskType, found.origin);
-      // Replace a warm host only once this run holds it, or it still counts as idle.
-      if (found.origin === 'warm') void this.ensureWarm(graphId);
+      // Replace a warm host only once this run holds it, or it still counts as idle. A host that
+      // serves more than one run returns to the warm set when the run ends, so only a host that
+      // ends after its run needs a replacement now.
+      if (found.origin === 'warm' && this.config.max_runs_per_host <= 1) {
+        void this.ensureWarm(graphId);
+      }
       return lease;
     }
     return this.startHost(graphId, taskType);
