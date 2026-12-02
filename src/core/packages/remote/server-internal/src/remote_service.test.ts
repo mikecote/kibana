@@ -849,3 +849,62 @@ it.each(['worker_thread', 'in_process'] as const)(
     }
   }
 );
+
+it('starts a child process with the memory flags and environment it was given and nothing else', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'remote-child-flags-'));
+  mkdirSync(join(directory, 'demo'));
+  writeFileSync(
+    join(directory, 'demo', 'graph.mjs'),
+    `
+    process.on('message', () => process.send({ kind: 'ready' }));
+    setInterval(() => {}, 100);
+  `
+  );
+  const forked: Array<{ execArgv?: string[]; env?: NodeJS.ProcessEnv }> = [];
+  const originalFork = childProcess.fork;
+  const spy = jest
+    .spyOn(jest.requireActual<typeof childProcess>('node:child_process'), 'fork')
+    .mockImplementation((...args: Parameters<typeof childProcess.fork>) => {
+      forked.push(args[2] ?? {});
+      return originalFork(...args);
+    });
+  process.env.KBN_TEST_SECRET = 'must-not-reach-the-child';
+  const service = new RemoteService(logger, { bundleDirectory: directory });
+  service.discover([FIXTURE]);
+  service.register({
+    id: 'demo',
+    root: DemoRootToken,
+    contributions: [DemoStepKind],
+    dependencies: [DemoCatalogToken],
+  });
+  service.bind(EchoToken, () => new Echo());
+  try {
+    await service.start();
+    const host = await hostLease(service, logger, 'child_process', {
+      maxOldGenerationMb: 192,
+      maxYoungGenerationMb: 4,
+      execArgv: ['--optimize-for-size'],
+      env: { LD_PRELOAD: '/lib/libjemalloc.so.2', MALLOC_CONF: 'narenas:2' },
+    })('demo');
+    expect(forked).toHaveLength(1);
+    expect(forked[0].execArgv).toEqual(
+      expect.arrayContaining([
+        '--max-old-space-size=192',
+        '--max-semi-space-size=4',
+        '--optimize-for-size',
+      ])
+    );
+    expect(forked[0].env).toMatchObject({
+      LD_PRELOAD: '/lib/libjemalloc.so.2',
+      MALLOC_CONF: 'narenas:2',
+    });
+    expect(forked[0].env?.KBN_TEST_SECRET).toBeUndefined();
+    // Closing a process host kills it: SIGKILL needs no cooperation from the child.
+    await host.connection.kill(new Error('done'));
+    expect(host.connection.exit()).toEqual({ reason: 'killed' });
+  } finally {
+    delete process.env.KBN_TEST_SECRET;
+    spy.mockRestore();
+    rmSync(directory, { recursive: true });
+  }
+}, 15000);

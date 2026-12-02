@@ -382,6 +382,21 @@ describe('WorkerTaskRunner', () => {
       }
     });
 
+    it('settles back to warm_hosts idle hosts once concurrent runs are over', async () => {
+      const t = await setup('worker_thread', { warm_hosts: 1 });
+      try {
+        t.hosts.start(['fixture']);
+        await waitFor(() => t.hosts.snapshot().length === 1);
+        await Promise.all([1, 2, 3, 4].map(() => t.runnerFor('ok').run()));
+        // Hosts that served their one run end; only the warm set remains, and it stays that size.
+        await waitFor(() => t.hosts.snapshot().length === 1);
+        await new Promise((resolveWait) => setTimeout(resolveWait, 500));
+        expect(t.hosts.snapshot()).toEqual([expect.objectContaining({ served: 0, active: 0 })]);
+      } finally {
+        await t.stop();
+      }
+    });
+
     it('starts a second host when the first has no room', async () => {
       const t = await setup('worker_thread');
       try {
