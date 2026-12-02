@@ -7,7 +7,6 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import { registerRemoteLeaseParents, getRemoteLeaseParent } from '@kbn/core-remote-server';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -25,19 +24,18 @@ import {
 import type { Logger } from '@kbn/logging';
 import type { ServiceToken } from '@kbn/core-di';
 import type {
-  RemoteBackend,
   RemoteHostConnection,
-  RemoteHostGraphs,
   RemoteHostLaunch,
-  RemoteHostManager,
-  RemoteLease,
+  RemoteHostMode,
   RemoteRegistration,
+  RemoteScopeFacts,
   RemoteSession,
   RemoteSetup,
+  ScopeBindingFactory,
+  ScopeFactsWriter,
   ScopeLookup,
   RemoteRunState,
   RemoteRunDefinitionFacts,
-  RemoteLeaseParent,
 } from '@kbn/core-remote-server';
 import { buildExecutor } from './build_executor';
 import { CoordinatorGateway } from './coordinator_gateway';
@@ -54,16 +52,16 @@ interface Graph {
 }
 
 /**
- * Core-owned remote execution surface. Plugins register graphs and bind coordinator
- * capabilities; Task Manager registers the host manager that actually spawns and owns hosts.
- * Core's own job is what makes a host useful: the spec built from plugin declarations, the
- * main-Kibana end of the RPC channel, and the scope registry.
+ * Core-owned remote execution registry. Plugins register graphs and bind coordinator
+ * capabilities. Core builds the spec from their declarations, owns the main-Kibana end of each
+ * RPC session and the scope registry, and describes what to launch. It starts no hosts and holds
+ * no mode: Task Manager decides the mode, launches hosts and attaches them.
  */
 export class RemoteService implements RemoteSetup {
   private readonly modules: RemoteModule[] = [];
   private readonly registrations = new Map<string, RemoteRegistration>();
-  private readonly bindings = new Map<string, (scopes: ScopeLookup) => object>();
-  private readonly inProcessBindings = new Map<string, (scopes: ScopeLookup) => object>();
+  private readonly bindings = new Map<string, ScopeBindingFactory>();
+  private readonly inProcessBindings = new Map<string, ScopeBindingFactory>();
   private readonly graphs = new Map<string, Graph>();
   private readonly scopes = new Map<string, unknown>();
   private readonly runStates = new Map<
@@ -73,21 +71,20 @@ export class RemoteService implements RemoteSetup {
   private readonly definitionFacts = new Map<string, RemoteRunDefinitionFacts>();
   private readonly stepTypes = new Map<string, ReadonlyMap<string, string>>();
   private readonly stepOutputLimits = new Map<string, ReadonlyMap<string, number>>();
-  private readonly leaseParentTokens = new Map<
-    string,
-    {
-      token: object;
-      associateChild: (childExecutionId: string, parent: RemoteLeaseParent) => void;
-      reserveChild: (parent: RemoteLeaseParent) => string;
-      bindChild: (slot: string, childExecutionId: string) => void;
-      releaseChild: (slot: string) => void;
-    }
-  >();
   private readonly scopeControllers = new Map<string, AbortController>();
-  private hostManagerFactory?: (graphs: RemoteHostGraphs) => RemoteHostManager;
-  private hostManager?: RemoteHostManager;
-  private backend: RemoteBackend = 'worker_thread';
   private started = false;
+  private markReady!: () => void;
+  private readonly ready = new Promise<void>((resolve) => {
+    this.markReady = resolve;
+  });
+  private readonly factsWriter: ScopeFactsWriter = {
+    setFacts: (scopeId, facts) => {
+      if (!this.scopeControllers.has(scopeId)) {
+        throw new Error(`Unknown remote invocation scope "${scopeId}"`);
+      }
+      this.storeFacts(scopeId, facts);
+    },
+  };
   private readonly lookup: ScopeLookup = {
     getRunDefinitionFacts: (scopeId) => {
       const facts = this.definitionFacts.get(scopeId);
@@ -129,25 +126,8 @@ export class RemoteService implements RemoteSetup {
 
   constructor(
     private readonly logger: Logger,
-    private readonly limits: { maxOldGenerationSizeMb: number; bundleDirectory?: string } = {
-      maxOldGenerationSizeMb: 1024,
-    }
-  ) {
-    registerRemoteLeaseParents(this.lookup, (scopeId) => {
-      const token = this.leaseParentTokens.get(scopeId);
-      const controller = this.scopeControllers.get(scopeId);
-      return token && controller
-        ? {
-            token: token.token,
-            signal: controller.signal,
-            associateChild: token.associateChild,
-            reserveChild: token.reserveChild,
-            bindChild: token.bindChild,
-            releaseChild: token.releaseChild,
-          }
-        : undefined;
-    });
-  }
+    private readonly limits: { bundleDirectory?: string } = {}
+  ) {}
 
   public discover(pluginPaths: readonly string[]): void {
     for (const pluginPath of pluginPaths) {
@@ -172,117 +152,23 @@ export class RemoteService implements RemoteSetup {
     this.registrations.set(registration.id, registration);
   }
 
-  public bind(token: ServiceToken<unknown>, factory: (scopes: ScopeLookup) => object): void {
+  public bind(token: ServiceToken<unknown>, factory: ScopeBindingFactory): void {
     this.bindings.set(remoteTokenId(token), factory);
   }
 
-  public bindInProcess(
-    token: ServiceToken<unknown>,
-    factory: (scopes: ScopeLookup) => object
-  ): void {
+  public bindInProcess(token: ServiceToken<unknown>, factory: ScopeBindingFactory): void {
     this.inProcessBindings.set(remoteTokenId(token), factory);
   }
 
-  public setHostManager(create: (graphs: RemoteHostGraphs) => RemoteHostManager): void {
-    if (this.started) {
-      throw new Error('setHostManager must be called before Core starts remote execution');
-    }
-    if (this.hostManagerFactory) {
-      throw new Error('A remote host manager is already registered');
-    }
-    this.hostManagerFactory = create;
-  }
-
-  public async lease<T>(
-    id: string,
-    options: { settingsKey?: string; signal?: AbortSignal; runId?: string } = {}
-  ): Promise<RemoteLease<T>> {
-    if (!this.hostManager) {
-      throw new Error(
-        `Remote graph "${id}" has no host manager; Task Manager must call setHostManager during setup`
-      );
-    }
-    const manager = this.hostManager;
-    const acquired = await manager.acquire(id, {
-      settingsKey: options.settingsKey ?? '',
-      runId: options.runId ?? 'unknown',
-      signal: options.signal,
-      parent: getRemoteLeaseParent(),
-    });
-    const session = acquired.value as RemoteSession<T>;
-    const scopeIds = new Set<string>();
-    let released = false;
-    const assertActive = () => {
-      if (released) throw new Error('Remote lease is released');
-    };
-    const stub = new Proxy(session.stub as object, {
-      get(target, property) {
-        assertActive();
-        if (property === 'then' || property === 'catch' || property === 'finally') return;
-        const member = Reflect.get(target, property);
-        return typeof member === 'function'
-          ? (...args: unknown[]) => {
-              assertActive();
-              return Reflect.apply(member, target, args);
-            }
-          : member;
-      },
-    }) as T;
-    return {
-      stub,
-      openScope: (state, runState, stepOutputLimits, stepTypes, definitionFacts) => {
-        assertActive();
-        const scopeId = session.openScope(
-          state,
-          runState,
-          stepOutputLimits,
-          stepTypes,
-          definitionFacts
-        );
-        scopeIds.add(scopeId);
-        this.leaseParentTokens.set(scopeId, {
-          token: acquired.parentToken,
-          associateChild: (childExecutionId, parent) =>
-            manager.associateScheduledChild(id, childExecutionId, parent),
-          reserveChild: (parent) => manager.reserveScheduledChild(id, parent),
-          bindChild: (slot, childExecutionId) =>
-            manager.bindScheduledChild(id, slot, childExecutionId),
-          releaseChild: (slot) => manager.releaseScheduledReservation(id, slot),
-        });
-        return scopeId;
-      },
-      closeScope: (scopeId) => {
-        if (scopeIds.delete(scopeId)) session.closeScope(scopeId);
-      },
-      getScope: <TState>(scopeId: string) => {
-        assertActive();
-        if (!scopeIds.has(scopeId)) throw new Error('Scope does not belong to this lease');
-        return session.getScope<TState>(scopeId);
-      },
-      release: async (discard) => {
-        if (released) return;
-        released = true;
-        for (const scopeId of scopeIds) session.closeScope(scopeId);
-        scopeIds.clear();
-        await acquired.release(discard);
-      },
-    };
-  }
-
-  public async start(backend: RemoteBackend): Promise<void> {
+  /** Builds every registered graph's spec and coordinator. Starts no hosts. */
+  public async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
-    this.backend = backend;
     if (this.registrations.size === 0) {
       this.logger.info('No remote graphs registered; skipping remote startup');
+      this.markReady();
       return;
     }
-    if (!this.hostManagerFactory) {
-      throw new Error(
-        'No remote host manager registered for core.remote; Task Manager must call setHostManager during setup'
-      );
-    }
-    this.logger.info('Starting remote execution with backend ' + backend);
     for (const registration of this.registrations.values()) {
       const spec = this.buildSpec(registration);
       const coordinator = this.materializeCoordinator(spec);
@@ -292,53 +178,44 @@ export class RemoteService implements RemoteSetup {
         gateway: new CoordinatorGateway(coordinator),
       });
     }
-    this.hostManager = this.hostManagerFactory({
-      describe: (id) => this.describe(id),
-      attach: (id, connection) => this.attach(id, connection),
-    });
-    await this.hostManager.start([...this.registrations.keys()]);
+    this.markReady();
+  }
+
+  public whenStarted(): Promise<void> {
+    return this.ready;
   }
 
   public async stop(): Promise<void> {
-    try {
-      await this.hostManager?.stop();
-    } catch (error) {
-      this.logger.error(error);
-      throw error;
-    } finally {
-      this.scopes.clear();
-    }
+    this.scopes.clear();
   }
 
-  private describe(id: string): RemoteHostLaunch {
+  public describe(id: string, mode: RemoteHostMode): RemoteHostLaunch {
     const graph = this.graphs.get(id);
     if (!graph) throw new Error(`Remote graph "${id}" is not registered`);
-    if (this.backend === 'in_process') {
-      return { backend: 'in_process', id, start: () => this.startInProcess(id, graph) };
+    if (mode === 'in_process') {
+      return { mode: 'in_process', id, start: () => this.startInProcess(id, graph) };
     }
-    if (this.backend === 'child_process') {
+    if (mode === 'child_process') {
       const entry = join(this.bundleDirectory(), id, 'graph.mjs');
       if (!existsSync(entry)) throw new Error(`Remote bundle missing: ${entry}`);
       // Reject invalid measurement settings before the caller allocates a child.
       getIpcMessageDelayMs();
       return {
-        backend: 'child_process',
+        mode: 'child_process',
         id,
         entry,
         signature: graphSignature(graph.spec),
         gateway: graph.gateway,
-        maxOldGenerationSizeMb: this.getMaxOldGenerationSizeMb(),
       };
     }
     const bundledEntry = join(this.bundleDirectory(), id, 'graph.mjs');
     return {
-      backend: 'worker_thread',
+      mode: 'worker_thread',
       id,
       entry: existsSync(bundledEntry) ? bundledEntry : ENTRY,
       workerData: graph.spec,
       ...(existsSync(bundledEntry) ? { bundled: { signature: graphSignature(graph.spec) } } : {}),
       gateway: graph.gateway,
-      maxOldGenerationSizeMb: this.getMaxOldGenerationSizeMb(),
     };
   }
 
@@ -348,24 +225,14 @@ export class RemoteService implements RemoteSetup {
     );
   }
 
-  private getMaxOldGenerationSizeMb(): number {
-    const envVal = process.env.KBN_REMOTE_MAX_OLD_SPACE_MB;
-    if (envVal) {
-      const parsed = Number.parseInt(envVal, 10);
-      if (Number.isFinite(parsed) && parsed > 0) return parsed;
-    }
-    return this.limits.maxOldGenerationSizeMb;
-  }
-
-  /** Registers a launched host's scopes with Core and returns the session the caller leases out. */
-  private attach(id: string, connection: RemoteHostConnection): RemoteSession<unknown> {
+  /** Registers a launched host's scopes with Core and returns the session for its runs. */
+  public attach(id: string, connection: RemoteHostConnection): RemoteSession<unknown> {
     const scopeIds = new Set<string>();
     let closed = false;
     const endScope = (scopeId: string, reason: Error) => {
       if (!scopeIds.delete(scopeId)) return;
       const controller = this.scopeControllers.get(scopeId);
       this.scopeControllers.delete(scopeId);
-      this.leaseParentTokens.delete(scopeId);
       this.scopes.delete(scopeId);
       this.runStates.delete(scopeId);
       this.stepOutputLimits.delete(scopeId);
@@ -387,25 +254,17 @@ export class RemoteService implements RemoteSetup {
     }
     const session: RemoteSession<unknown> = {
       stub: connection.stub,
-      openScope: (state, runState, stepOutputLimits, stepTypes, definitionFacts) => {
+      openScope: (state, facts) => {
         if (closed) throw new Error('Remote host is closed');
         const scopeId = randomUUID();
-        const factsSnapshot = definitionFacts ? structuredClone(definitionFacts) : undefined;
         this.scopes.set(scopeId, state);
-        if (factsSnapshot) this.definitionFacts.set(scopeId, factsSnapshot);
-        if (runState)
-          this.runStates.set(scopeId, {
-            ...runState,
-            admittedChildren: new Set(runState.admittedChildren),
-          });
-        if (stepOutputLimits) this.stepOutputLimits.set(scopeId, new Map(stepOutputLimits));
-        if (stepTypes) this.stepTypes.set(scopeId, new Map(stepTypes));
         this.scopeControllers.set(scopeId, new AbortController());
+        if (facts) this.storeFacts(scopeId, facts);
         scopeIds.add(scopeId);
         return scopeId;
       },
       closeScope: (scopeId) => {
-        endScope(scopeId, new Error('Remote scope closed or lease released'));
+        endScope(scopeId, new Error('Remote scope closed'));
       },
       getScope: <TState>(scopeId: string) => {
         if (!scopeIds.has(scopeId)) throw new Error('Scope does not belong to this remote host');
@@ -413,6 +272,19 @@ export class RemoteService implements RemoteSetup {
       },
     };
     return session;
+  }
+
+  private storeFacts(scopeId: string, facts: RemoteScopeFacts): void {
+    const { runState, stepOutputLimits, stepTypes, definitionFacts } = facts;
+    if (definitionFacts) this.definitionFacts.set(scopeId, structuredClone(definitionFacts));
+    if (runState) {
+      this.runStates.set(scopeId, {
+        ...runState,
+        admittedChildren: new Set(runState.admittedChildren),
+      });
+    }
+    if (stepOutputLimits) this.stepOutputLimits.set(scopeId, new Map(stepOutputLimits));
+    if (stepTypes) this.stepTypes.set(scopeId, new Map(stepTypes));
   }
 
   private buildSpec(registration: RemoteRegistration): RemoteWorkerSpec {
@@ -517,7 +389,7 @@ export class RemoteService implements RemoteSetup {
       if (!factory) {
         throw new Error(`Coordinator capability "${id}" was declared but not bound`);
       }
-      coordinator.set(id, factory(this.lookup));
+      coordinator.set(id, factory(this.lookup, this.factsWriter));
     }
     return coordinator;
   }
@@ -543,7 +415,7 @@ export class RemoteService implements RemoteSetup {
     try {
       for (const { tokenId } of graph.spec.executorProviders) {
         const factory = this.inProcessBindings.get(tokenId);
-        if (factory) overrides.set(tokenId, factory(this.lookup));
+        if (factory) overrides.set(tokenId, factory(this.lookup, this.factsWriter));
       }
       executor = await buildExecutor(graph.spec, values, loaded, undefined, overrides);
     } catch (error) {
@@ -579,6 +451,12 @@ export class RemoteService implements RemoteSetup {
             await (executor as AsyncDisposable)[Symbol.asyncDispose]();
           }
         } finally {
+          // Closing a port does not settle calls in flight; disposing the stub fails them.
+          try {
+            (stub as { [Symbol.dispose]?: () => void })[Symbol.dispose]?.();
+          } catch {
+            // The session is going away either way.
+          }
           port1.close();
           port2.close();
         }
@@ -592,6 +470,8 @@ export class RemoteService implements RemoteSetup {
       alive: () => alive,
       close: dispose,
       kill: () => dispose(),
+      // The run shares main, so there is no separate host to measure.
+      usage: async () => ({}),
     };
   }
 }

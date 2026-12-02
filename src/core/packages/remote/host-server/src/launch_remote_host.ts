@@ -17,28 +17,109 @@ import {
   type IpcSession,
 } from '@kbn/core-remote-common';
 import type { Logger } from '@kbn/logging';
-import type { RemoteHostConnection, RemoteHostLaunch } from '@kbn/core-remote-server';
+import type {
+  RemoteHostConnection,
+  RemoteHostLaunch,
+  RemoteHostMode,
+  RemoteHostOptions,
+  RemoteHostUsage,
+  RemoteSession,
+  RemoteSetup,
+} from '@kbn/core-remote-server';
 import { createManagedWorker } from '@kbn/core-threads-server-internal';
 
 /**
- * Spawns (or, for `in_process`, assembles) whatever Core described for one graph, and returns
- * the connection the caller owns: when it starts, how many exist, and when one is retired or
- * killed is the caller's decision, not this function's.
+ * Describes a graph, launches one host for it and attaches the host to Core's scope registry.
+ * This is the whole seam between Core and whoever owns the hosts.
+ */
+export async function startRemoteHost(
+  remote: Pick<RemoteSetup, 'whenStarted' | 'describe' | 'attach'>,
+  graphId: string,
+  mode: RemoteHostMode,
+  options: RemoteHostOptions,
+  logger: Logger
+): Promise<{ connection: RemoteHostConnection; session: RemoteSession<unknown> }> {
+  await remote.whenStarted();
+  const connection = await launchRemoteHost(remote.describe(graphId, mode), options, logger);
+  return { connection, session: remote.attach(graphId, connection) };
+}
+
+/** Environment a child process inherits. Anything else, such as `LD_PRELOAD`, comes from options. */
+const INHERITED_ENV = [
+  'PATH',
+  'HOME',
+  'LANG',
+  'TZ',
+  'NODE_ENV',
+  'NODE_EXTRA_CA_CERTS',
+  'KBN_REMOTE_SEAM_LOG',
+  'KBN_REMOTE_HEAP_LOG',
+  'KBN_REMOTE_TIMING_LOG',
+  'KBN_REMOTE_MODULE_LOG',
+  'KBN_REMOTE_WIRE_LOG',
+  'KBN_REMOTE_MESSAGE_DELAY_MS',
+];
+
+/**
+ * Starts one host, or for `in_process` assembles it, from what Core described. The caller owns
+ * the connection: how many exist, when each starts and when one is killed are its decisions, not
+ * this function's.
  */
 export async function launchRemoteHost(
   launch: RemoteHostLaunch,
+  options: RemoteHostOptions,
   logger: Logger
 ): Promise<RemoteHostConnection> {
-  if (launch.backend === 'in_process') return launch.start();
-  if (launch.backend === 'child_process') return startProcess(launch, logger);
-  return startWorker(launch, logger);
+  if (launch.mode === 'in_process') return launch.start();
+  if (launch.mode === 'child_process') return startProcess(launch, options, logger);
+  if (launch.bundled) return startBundledWorker(launch, launch.bundled.signature, options, logger);
+  return startWorker(launch, options, logger);
+}
+
+/**
+ * Reads usage live while the host runs and keeps the last reading, so a host that was killed or
+ * crashed still reports what it had used when it was last sampled.
+ */
+function lastKnownUsage(read: () => Promise<RemoteHostUsage | undefined>) {
+  let last: RemoteHostUsage = {};
+  return async (): Promise<RemoteHostUsage> => {
+    try {
+      const reading = await read();
+      if (reading) last = reading;
+    } catch {
+      // The host is gone; the previous reading stands.
+    }
+    return last;
+  };
+}
+
+/**
+ * Closing a port does not settle calls already in flight, so a run awaiting a killed host would
+ * wait forever. Disposing the stub fails them with the session's error instead.
+ */
+function endSession(stub: unknown, port: { close(): void }): void {
+  try {
+    (stub as { [Symbol.dispose]?: () => void })[Symbol.dispose]?.();
+  } catch {
+    // Disposal errors during teardown do not matter; the port is closed next.
+  }
+  port.close();
+}
+
+function resourceLimits(options: RemoteHostOptions) {
+  return {
+    maxOldGenerationSizeMb: options.maxOldGenerationMb,
+    ...(options.maxYoungGenerationMb !== undefined
+      ? { maxYoungGenerationSizeMb: options.maxYoungGenerationMb }
+      : {}),
+  };
 }
 
 async function startWorker(
-  launch: Extract<RemoteHostLaunch, { backend: 'worker_thread' }>,
+  launch: Extract<RemoteHostLaunch, { mode: 'worker_thread' }>,
+  options: RemoteHostOptions,
   logger: Logger
 ): Promise<RemoteHostConnection> {
-  if (launch.bundled) return startBundledWorker(launch, launch.bundled.signature, logger);
   const { port1, port2 } = new MessageChannel();
   const stub = openPortSession(port1, launch.gateway);
   let alive = true;
@@ -48,7 +129,7 @@ async function startWorker(
     entry: launch.entry,
     workerData: launch.workerData,
     connectionPort: port2,
-    resourceLimits: { maxOldGenerationSizeMb: launch.maxOldGenerationSizeMb },
+    resourceLimits: resourceLimits(options),
     logger,
     unref: true,
     // A transferred port cannot be reused. A replacement worker needs a new port; this handle does not restart.
@@ -59,7 +140,7 @@ async function startWorker(
       logger.warn(
         `Remote graph "${launch.id}" worker exited (${info.reason}); outstanding calls fail and are not replayed`
       );
-      port1.close();
+      endSession(stub, port1);
     },
   });
   worker.start();
@@ -73,9 +154,11 @@ async function startWorker(
   logger.info(`Remote graph "${launch.id}" ready on worker thread ${worker.status().threadId}`);
   const stop = async () => {
     alive = false;
-    port1.close();
+    endSession(stub, port1);
     await worker.stop();
   };
+  // A host whose transport died has nobody to talk to; end it rather than leave it running.
+  terminated.addEventListener('abort', () => void stop(), { once: true });
   return {
     stub,
     terminated,
@@ -84,13 +167,15 @@ async function startWorker(
     // `worker.stop()` always terminates the isolate (Node's `Worker.terminate()`), including a
     // worker stuck in a synchronous loop, so a graceful close is already a hard kill here.
     kill: async () => stop(),
+    usage: lastKnownUsage(() => worker.usage()),
   };
 }
 
 /** Boots a thread straight from the prebuilt `graph.mjs` bundle, with no source transpiler. */
 async function startBundledWorker(
-  launch: Extract<RemoteHostLaunch, { backend: 'worker_thread' }>,
+  launch: Extract<RemoteHostLaunch, { mode: 'worker_thread' }>,
   signature: string,
+  options: RemoteHostOptions,
   logger: Logger
 ): Promise<RemoteHostConnection> {
   const { port1, port2 } = new MessageChannel();
@@ -100,7 +185,7 @@ async function startBundledWorker(
   const worker = new Worker(launch.entry, {
     workerData: { __kbnRemoteBundlePort: port2, signature },
     transferList: [port2],
-    resourceLimits: { maxOldGenerationSizeMb: launch.maxOldGenerationSizeMb },
+    resourceLimits: resourceLimits(options),
   });
   const markDead = (reason: string) => {
     if (!alive) return;
@@ -108,7 +193,7 @@ async function startBundledWorker(
     logger.warn(
       `Remote graph "${launch.id}" worker thread exited (${reason}); outstanding calls fail and are not replayed`
     );
-    port1.close();
+    endSession(stub, port1);
   };
   worker.once('exit', (code: number) => markDead(`code ${code}`));
   worker.on('error', (error: Error) => markDead(error.message));
@@ -147,41 +232,58 @@ async function startBundledWorker(
   logger.info(`Remote graph "${launch.id}" ready on bundled worker thread ${worker.threadId}`);
   const stop = async () => {
     alive = false;
-    port1.close();
+    endSession(stub, port1);
     await worker.terminate();
   };
-  return { stub, terminated, alive: () => alive, close: stop, kill: async () => stop() };
+  terminated.addEventListener('abort', () => void stop(), { once: true });
+  return {
+    stub,
+    terminated,
+    alive: () => alive,
+    close: stop,
+    kill: async () => stop(),
+    usage: lastKnownUsage(async () => {
+      if (!alive) return undefined;
+      const [cpu, heap] = await Promise.all([worker.cpuUsage(), worker.getHeapStatistics()]);
+      return {
+        cpuUserUs: cpu.user,
+        cpuSystemUs: cpu.system,
+        heapUsedBytes: heap.used_heap_size,
+        heapSizeLimitBytes: heap.heap_size_limit,
+      };
+    }),
+  };
 }
 
 async function startProcess(
-  launch: Extract<RemoteHostLaunch, { backend: 'child_process' }>,
+  launch: Extract<RemoteHostLaunch, { mode: 'child_process' }>,
+  options: RemoteHostOptions,
   logger: Logger
 ): Promise<RemoteHostConnection> {
   const child = fork(launch.entry, [], {
     execArgv: [
-      `--max-old-space-size=${launch.maxOldGenerationSizeMb}`,
+      `--max-old-space-size=${options.maxOldGenerationMb}`,
+      ...(options.maxYoungGenerationMb !== undefined
+        ? [`--max-semi-space-size=${options.maxYoungGenerationMb}`]
+        : []),
+      ...(options.execArgv ?? []),
       ...(process.env.KBN_REMOTE_LOAD_HOOK ? ['--import', process.env.KBN_REMOTE_LOAD_HOOK] : []),
       ...(process.env.KBN_REMOTE_EXPOSE_GC === 'true' ? ['--expose-gc'] : []),
     ],
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
-    env: Object.fromEntries(
-      [
-        'PATH',
-        'HOME',
-        'LANG',
-        'TZ',
-        'NODE_ENV',
-        'NODE_EXTRA_CA_CERTS',
-        'KBN_REMOTE_SEAM_LOG',
-        'KBN_REMOTE_HEAP_LOG',
-        'KBN_REMOTE_TIMING_LOG',
-        'KBN_REMOTE_MODULE_LOG',
-        'KBN_REMOTE_WIRE_LOG',
-        'KBN_REMOTE_MESSAGE_DELAY_MS',
-      ].flatMap((key) => (process.env[key] === undefined ? [] : [[key, process.env[key]]]))
-    ),
+    env: {
+      ...Object.fromEntries(
+        INHERITED_ENV.flatMap((key) =>
+          process.env[key] === undefined ? [] : [[key, process.env[key]]]
+        )
+      ),
+      ...options.env,
+    },
   });
-  const session = openIpcSession<{ residentSetSize(): number }>(child, launch.gateway);
+  const session = openIpcSession<{ residentSetSize(): number; usage(): Promise<RemoteHostUsage> }>(
+    child,
+    launch.gateway
+  );
   try {
     await new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(
@@ -215,13 +317,19 @@ async function startProcess(
   }
   logger.info(`Remote graph "${launch.id}" ready in process ${child.pid}`);
   const terminated = watchTransport(child, session.signal);
+  const isAlive = () => child.connected && child.exitCode === null && child.signalCode === null;
+  // A child whose transport died is still running. Close it gracefully, so its executor aborts
+  // active work, rather than leave it running with nobody to talk to.
+  terminated.addEventListener('abort', () => void closeChild(child, session).catch(() => {}), {
+    once: true,
+  });
   return {
     stub: session.remote,
     terminated,
-    alive: () => child.connected && child.exitCode === null && child.signalCode === null,
+    alive: isAlive,
     close: () => closeChild(child, session),
     kill: () => closeChild(child, session, { graceful: false }),
-    rssBytes: async () => session.remote.residentSetSize(),
+    usage: lastKnownUsage(async () => (isAlive() ? session.remote.usage() : undefined)),
   };
 }
 

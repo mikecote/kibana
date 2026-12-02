@@ -73,8 +73,11 @@ export function createInternalCoreSetupMock() {
       register: () => undefined,
       bind: () => undefined,
       bindInProcess: () => undefined,
-      setHostManager: () => undefined,
-      lease: async () => {
+      whenStarted: async () => undefined,
+      describe: () => {
+        throw new Error('Remote execution was not started in this test');
+      },
+      attach: () => {
         throw new Error('Remote execution was not started in this test');
       },
     }),

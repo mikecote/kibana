@@ -37,7 +37,6 @@ import { injectionServiceMock } from '@kbn/core-di-mocks';
 import { dataStreamServiceMock } from '@kbn/core-data-streams-server-mocks';
 import { pubSubServiceMock } from '@kbn/core-pubsub-server-mocks';
 import { userStorageServiceMock } from '@kbn/core-user-storage-server-mocks';
-import type { RemoteLease } from '@kbn/core-remote-server';
 import { lazyObject } from '@kbn/lazy-object';
 
 type CoreSetupMockType = MockedKeys<CoreSetup> & {
@@ -101,19 +100,9 @@ export function createCoreSetupMock({
       register: jest.fn(),
       bind: jest.fn(),
       bindInProcess: jest.fn(),
-      setHostManager: jest.fn(),
-      lease: jest.fn(
-        async <T>(
-          _id: string,
-          _options?: { settingsKey?: string; signal?: AbortSignal }
-        ): Promise<RemoteLease<T>> => ({
-          stub: {} as T,
-          openScope: jest.fn(() => 'scope'),
-          closeScope: jest.fn(),
-          getScope: jest.fn(),
-          release: jest.fn(),
-        })
-      ),
+      whenStarted: jest.fn(async () => undefined),
+      describe: jest.fn(),
+      attach: jest.fn(),
     }) as CoreSetupMockType['remote'],
     getStartServices: jest
       .fn<Promise<[ReturnType<typeof createCoreStartMock>, object, any]>, []>()

@@ -694,10 +694,7 @@ export class Server {
 
     await this.plugins.start(this.coreStart);
 
-    const remoteConfig = await firstValueFrom(
-      this.configService.atPath<CoreConfigType>(coreConfig.path)
-    );
-    await this.remote.start(remoteConfig.remote?.backend ?? 'worker_thread');
+    await this.remote.start();
 
     await this.http.start();
 

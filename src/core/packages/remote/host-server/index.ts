@@ -7,4 +7,4 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-export { launchRemoteHost } from './src/launch_remote_host';
+export { launchRemoteHost, startRemoteHost } from './src/launch_remote_host';

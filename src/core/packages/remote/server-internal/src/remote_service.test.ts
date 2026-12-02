@@ -13,12 +13,11 @@ import * as childProcess from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { ScopeLookup } from '@kbn/core-remote-server';
+import type { ScopeFactsWriter, ScopeLookup } from '@kbn/core-remote-server';
 import type { Logger } from '@kbn/logging';
 import { RemoteService } from './remote_service';
-import { createTestHostManager } from './__fixtures__/test_host_manager';
+import { hostLease } from './__fixtures__/test_hosts';
 import { Echo } from './__fixtures__/demo_plugin/server/remote/echo';
-import { Root } from './__fixtures__/demo_plugin/server/remote/root';
 import {
   DemoCatalogToken,
   DemoRootToken,
@@ -43,8 +42,8 @@ const logger = {
   get: () => logger,
 } as unknown as Logger;
 
-function createService(maxRuns = 100): RemoteService {
-  const service = new RemoteService(logger, { maxOldGenerationSizeMb: 256 });
+function createService(): RemoteService {
+  const service = new RemoteService(logger);
   service.discover([FIXTURE]);
   service.register({
     id: 'demo',
@@ -53,7 +52,6 @@ function createService(maxRuns = 100): RemoteService {
     dependencies: [DemoCatalogToken],
   });
   service.bind(EchoToken, () => new Echo());
-  service.setHostManager(createTestHostManager(logger, { maxRuns, maxAgeMs: 60_000 }));
   return service;
 }
 
@@ -62,8 +60,12 @@ describe('RemoteService', () => {
 
   it('runs the same graph in-process when Core selects that backend', async () => {
     const service = createService();
-    await service.start('in_process');
-    const session = await service.lease<{
+    await service.start();
+    const session = await hostLease(
+      service,
+      logger,
+      'in_process'
+    )<{
       run(request: { scopeId: string; steps?: Array<{ type: string }> }): Promise<{
         executor: { isMainThread: boolean };
         coordinator: { isMainThread: boolean; marker: string };
@@ -85,8 +87,12 @@ describe('RemoteService', () => {
 
   it('runs the executor on a worker and coordinator capabilities on main', async () => {
     const service = createService();
-    await service.start('worker_thread');
-    const session = await service.lease<{
+    await service.start();
+    const session = await hostLease(
+      service,
+      logger,
+      'worker_thread'
+    )<{
       run(request: { scopeId: string; steps?: Array<{ type: string }> }): Promise<{
         executor: { isMainThread: boolean; threadId: number };
         coordinator: { isMainThread: boolean; marker: string; threadId: number };
@@ -129,7 +135,7 @@ describe('RemoteService', () => {
   });
 
   it('ignores another graph root, catalogue, and coordinator capability', async () => {
-    const service = new RemoteService(logger, { maxOldGenerationSizeMb: 256 });
+    const service = new RemoteService(logger);
     service.discover([OTHER_FIXTURE, FIXTURE]);
     service.register({
       id: 'demo',
@@ -138,9 +144,12 @@ describe('RemoteService', () => {
       dependencies: [DemoCatalogToken],
     });
     service.bind(EchoToken, () => new Echo());
-    service.setHostManager(createTestHostManager(logger));
-    await service.start('in_process');
-    const session = await service.lease<{
+    await service.start();
+    const session = await hostLease(
+      service,
+      logger,
+      'in_process'
+    )<{
       run(request: { scopeId: string; steps?: Array<{ type: string }> }): Promise<{
         outputs: Array<{ marker: string }>;
       }>;
@@ -155,13 +164,13 @@ describe('RemoteService', () => {
 });
 
 it('reuses coordinator bindings across retired and replacement hosts', async () => {
-  const service = createService(1);
+  const service = createService();
   const factory = jest.fn(() => new Echo());
   service.bind(EchoToken, factory);
   try {
-    await service.start('in_process');
+    await service.start();
     for (let index = 0; index < 12; index++) {
-      const lease = await service.lease('demo');
+      const lease = await hostLease(service, logger, 'in_process')('demo');
       await lease.release();
     }
     expect(factory).toHaveBeenCalledTimes(1);
@@ -187,10 +196,7 @@ it('rejects an unspawned child promptly without waiting for exit and can stop', 
   const fork = jest
     .spyOn(jest.requireActual<typeof childProcess>('node:child_process'), 'fork')
     .mockReturnValue(child);
-  const service = new RemoteService(logger, {
-    maxOldGenerationSizeMb: 256,
-    bundleDirectory: directory,
-  });
+  const service = new RemoteService(logger, { bundleDirectory: directory });
   service.discover([FIXTURE]);
   service.register({
     id: 'demo',
@@ -199,9 +205,11 @@ it('rejects an unspawned child promptly without waiting for exit and can stop', 
     dependencies: [DemoCatalogToken],
   });
   service.bind(EchoToken, () => new Echo());
-  service.setHostManager(createTestHostManager(logger));
   try {
-    await expect(service.start('child_process')).rejects.toThrow('spawn EAGAIN');
+    await service.start();
+    await expect(hostLease(service, logger, 'child_process')('demo')).rejects.toThrow(
+      'spawn EAGAIN'
+    );
     await service.stop();
     expect(child.kill).not.toHaveBeenCalled();
   } finally {
@@ -210,7 +218,7 @@ it('rejects an unspawned child promptly without waiting for exit and can stop', 
   }
 }, 2000);
 
-it('disposes an active in-process executor before stop resolves', async () => {
+it('disposes an active in-process executor before closing the host resolves', async () => {
   const started = Promise.withResolvers<void>();
   const aborted = jest.fn();
   const sideEffect = jest.fn();
@@ -224,11 +232,15 @@ it('disposes an active in-process executor before stop resolves', async () => {
     },
   }));
   try {
-    await service.start('in_process');
-    const session = await service.lease<{ untilDisposed(): Promise<void> }>('demo');
+    await service.start();
+    const session = await hostLease(
+      service,
+      logger,
+      'in_process'
+    )<{ untilDisposed(): Promise<void> }>('demo');
     const pending = session.stub.untilDisposed().catch(() => {});
     await started.promise;
-    await service.stop();
+    await session.release();
     expect(aborted).toHaveBeenCalledTimes(1);
     const count = sideEffect.mock.calls.length;
     await new Promise((resolve) => setTimeout(resolve, 25));
@@ -241,28 +253,31 @@ it('disposes an active in-process executor before stop resolves', async () => {
 
 it('closes both ports when an in-process binding factory throws', async () => {
   const channels: workerThreads.MessageChannel[] = [];
+  const closed: Array<Promise<void>> = [];
   const OriginalChannel = workerThreads.MessageChannel;
   const spy = jest
     .spyOn(jest.requireActual<typeof workerThreads>('node:worker_threads'), 'MessageChannel')
     .mockImplementation(() => {
       const channel = new OriginalChannel();
       channels.push(channel);
+      closed.push(
+        ...[channel.port1, channel.port2].map(
+          (port) => new Promise<void>((resolve) => port.once('close', resolve))
+        )
+      );
       return channel;
     });
   const service = createService();
   service.bindInProcess(DemoValueToken, () => {
     throw new Error('binding failed');
   });
-  const readiness = service.lease('demo').catch(() => {});
   try {
-    const startup = service.start('in_process');
-    const closed = channels
-      .flatMap(({ port1, port2 }) => [port1, port2])
-      .map((port) => new Promise<void>((resolve) => port.once('close', resolve)));
-    await expect(startup).rejects.toThrow('binding failed');
+    await service.start();
+    await expect(hostLease(service, logger, 'in_process')('demo')).rejects.toThrow(
+      'binding failed'
+    );
     expect(channels).toHaveLength(1);
     await Promise.all(closed);
-    await readiness;
   } finally {
     for (const { port1, port2 } of channels) {
       port1.close();
@@ -273,7 +288,7 @@ it('closes both ports when an in-process binding factory throws', async () => {
   }
 });
 
-it.each(['closeScope', 'stop', 'close', 'messageerror'] as const)(
+it.each(['closeScope', 'release', 'close', 'messageerror'] as const)(
   'ends scope lifetimes on %s and releases their controllers',
   async (event) => {
     const channels: workerThreads.MessageChannel[] = [];
@@ -299,8 +314,12 @@ it.each(['closeScope', 'stop', 'close', 'messageerror'] as const)(
     });
     let currentScope = '';
     try {
-      await service.start('in_process');
-      const session = await service.lease<{ bindingLabel(): Promise<string> }>('demo');
+      await service.start();
+      const session = await hostLease(
+        service,
+        logger,
+        'in_process'
+      )<{ bindingLabel(): Promise<string> }>('demo');
       for (let index = 0; index < 12; index++) {
         currentScope = session.openScope({});
         await session.stub.bindingLabel();
@@ -308,7 +327,7 @@ it.each(['closeScope', 'stop', 'close', 'messageerror'] as const)(
         expect(signal.aborted).toBe(false);
         expect(getEventListeners(signal, 'abort')).toHaveLength(0);
         if (event === 'closeScope') session.closeScope(currentScope);
-        else if (event === 'stop') await service.stop();
+        else if (event === 'release') await session.release();
         else channels[0].port1.emit(event, new Event(event));
         expect(signal.aborted).toBe(true);
         expect(() => session.getScope(currentScope)).toThrow();
@@ -366,10 +385,12 @@ it.each(['disconnect', 'messageerror'] as const)(
       return new ScopedEcho();
     });
     try {
-      await service.start('worker_thread');
-      const lease = await service.lease<{ run(request: { scopeId: string }): Promise<object> }>(
-        'demo'
-      );
+      await service.start();
+      const lease = await hostLease(
+        service,
+        logger,
+        'worker_thread'
+      )<{ run(request: { scopeId: string }): Promise<object> }>('demo');
       const scopeId = lease.openScope({});
       void lease.stub.run({ scopeId }).catch(() => {});
       await started.promise;
@@ -413,8 +434,12 @@ it.each(['close', 'messageerror', 'peerClose'] as const)(
       },
     }));
     try {
-      await service.start('in_process');
-      const lease = await service.lease<{ untilDisposed(): Promise<void> }>('demo');
+      await service.start();
+      const lease = await hostLease(
+        service,
+        logger,
+        'in_process'
+      )<{ untilDisposed(): Promise<void> }>('demo');
       void lease.stub.untilDisposed().catch(() => {});
       await started.promise;
       if (event === 'close') channels[0].port1.close();
@@ -426,7 +451,11 @@ it.each(['close', 'messageerror', 'peerClose'] as const)(
       await new Promise((resolve) => setTimeout(resolve, 25));
       expect(sideEffect).toHaveBeenCalledTimes(count);
       await lease.release();
-      const next = await service.lease<{ bindingLabel(): Promise<string> }>('demo');
+      const next = await hostLease(
+        service,
+        logger,
+        'in_process'
+      )<{ bindingLabel(): Promise<string> }>('demo');
       expect(channels).toHaveLength(2);
       expect(await next.stub.bindingLabel()).toBe('healthy');
       await next.release();
@@ -436,32 +465,6 @@ it.each(['close', 'messageerror', 'peerClose'] as const)(
     }
   }
 );
-
-it('rejects and logs shutdown when an in-process executor disposal hangs', async () => {
-  const gate = Promise.withResolvers<void>();
-  const dispose = jest
-    .spyOn(Root.prototype, Symbol.asyncDispose)
-    .mockImplementation(() => gate.promise);
-  const service = createService();
-  try {
-    await service.start('in_process');
-    jest.useFakeTimers();
-    const stopping = service.stop();
-    const rejected = expect(stopping).rejects.toThrow(
-      'Remote host "demo" did not close within 5000ms'
-    );
-    await jest.advanceTimersByTimeAsync(5000);
-    await rejected;
-    expect(dispose).toHaveBeenCalledTimes(1);
-    expect(logger.error).toHaveBeenCalledWith(
-      expect.objectContaining({ message: 'Remote host "demo" did not close within 5000ms' })
-    );
-  } finally {
-    gate.resolve();
-    jest.useRealTimers();
-    dispose.mockRestore();
-  }
-});
 
 it('kills and awaits a child that ignores coordinator disconnect', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'remote-ignore-disconnect-'));
@@ -483,10 +486,7 @@ it('kills and awaits a child that ignores coordinator disconnect', async () => {
       children.push(child);
       return child;
     });
-  const service = new RemoteService(logger, {
-    maxOldGenerationSizeMb: 256,
-    bundleDirectory: directory,
-  });
+  const service = new RemoteService(logger, { bundleDirectory: directory });
   service.discover([FIXTURE]);
   service.register({
     id: 'demo',
@@ -495,15 +495,14 @@ it('kills and awaits a child that ignores coordinator disconnect', async () => {
     dependencies: [DemoCatalogToken],
   });
   service.bind(EchoToken, () => new Echo());
-  service.setHostManager(createTestHostManager(logger));
   try {
-    await service.start('child_process');
+    await service.start();
+    const host = await hostLease(service, logger, 'child_process')('demo');
     const started = Date.now();
-    await service.stop();
+    await host.release();
     expect(children[0].signalCode).toBe('SIGKILL');
     expect(Date.now() - started).toBeLessThan(3000);
     expect(children[0].listenerCount('exit')).toBe(0);
-    await service.stop();
   } finally {
     for (const child of children)
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
@@ -535,10 +534,7 @@ it('bounds boot-timeout cleanup of a spawned child ignoring SIGTERM', async () =
       child.on('message', () => booting.resolve());
       return child;
     });
-  const service = new RemoteService(logger, {
-    maxOldGenerationSizeMb: 256,
-    bundleDirectory: directory,
-  });
+  const service = new RemoteService(logger, { bundleDirectory: directory });
   service.discover([FIXTURE]);
   service.register({
     id: 'demo',
@@ -547,10 +543,10 @@ it('bounds boot-timeout cleanup of a spawned child ignoring SIGTERM', async () =
     dependencies: [DemoCatalogToken],
   });
   service.bind(EchoToken, () => new Echo());
-  service.setHostManager(createTestHostManager(logger));
   try {
+    await service.start();
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
-    const startup = service.start('child_process');
+    const startup = hostLease(service, logger, 'child_process')('demo');
     const rejected = expect(startup).rejects.toThrow('boot timed out');
     await booting.promise;
     const started = Date.now();
@@ -589,10 +585,7 @@ it('rejects an invalid measurement delay before spawning a child', async () => {
   writeFileSync(join(directory, 'demo', 'graph.mjs'), '');
   const previous = process.env.KBN_REMOTE_MESSAGE_DELAY_MS;
   const spawn = jest.spyOn(childProcess, 'fork');
-  const service = new RemoteService(logger, {
-    maxOldGenerationSizeMb: 256,
-    bundleDirectory: directory,
-  });
+  const service = new RemoteService(logger, { bundleDirectory: directory });
   try {
     process.env.KBN_REMOTE_MESSAGE_DELAY_MS = 'invalid';
     service.discover([FIXTURE]);
@@ -603,8 +596,10 @@ it('rejects an invalid measurement delay before spawning a child', async () => {
       dependencies: [DemoCatalogToken],
     });
     service.bind(EchoToken, () => new Echo());
-    service.setHostManager(createTestHostManager(logger));
-    await expect(service.start('child_process')).rejects.toThrow('KBN_REMOTE_MESSAGE_DELAY_MS');
+    await service.start();
+    await expect(hostLease(service, logger, 'child_process')('demo')).rejects.toThrow(
+      'KBN_REMOTE_MESSAGE_DELAY_MS'
+    );
     expect(spawn).not.toHaveBeenCalled();
     await service.stop();
   } finally {
@@ -617,7 +612,7 @@ it('rejects an invalid measurement delay before spawning a child', async () => {
 
 it('uses the same declared-needs closure at runtime for a provider-only owner', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'remote-owner-needs-'));
-  const service = new RemoteService(logger, { maxOldGenerationSizeMb: 256 });
+  const service = new RemoteService(logger);
   try {
     const consumer = join(directory, 'consumer');
     const owner = join(directory, 'owner');
@@ -656,9 +651,12 @@ it('uses the same declared-needs closure at runtime for a provider-only owner', 
       contributions: [DemoStepKind],
     });
     service.bind(EchoToken, () => new Echo());
-    service.setHostManager(createTestHostManager(logger));
-    await service.start('in_process');
-    const session = await service.lease<{
+    await service.start();
+    const session = await hostLease(
+      service,
+      logger,
+      'in_process'
+    )<{
       run(request: {
         scopeId: string;
         steps: Array<{ type: string }>;
@@ -681,8 +679,8 @@ it('owns run sidecars and admissions only on coordinator, and clears them when a
     scopes = lookup;
     return new Echo();
   });
-  await service.start('in_process');
-  const lease = await service.lease('demo');
+  await service.start();
+  const lease = await hostLease(service, logger, 'in_process')('demo');
   try {
     if (!scopes) throw new Error('Coordinator binding missing');
     expect(() => scopes?.getRunState('unknown')).toThrow('scope');
@@ -704,7 +702,10 @@ it('owns run sidecars and admissions only on coordinator, and clears them when a
       metadata: { ki_verifier_chain: ['ancestor'], nested: { original: true } },
       parent: { workflowId: 'parent', executionId: 'parent-run' },
     };
-    const scopeId = lease.openScope({ request: true }, state, limits, types, definitionFacts);
+    const scopeId = lease.openScope(
+      { request: true },
+      { runState: state, stepOutputLimits: limits, stepTypes: types, definitionFacts }
+    );
     definitionFacts.workflowVersion = 999;
     definitionFacts.metadata.ki_verifier_chain.push('forged');
     definitionFacts.metadata.nested.original = false;
@@ -740,7 +741,15 @@ it('owns run sidecars and admissions only on coordinator, and clears them when a
     expect(() => scopes?.resolveStepOutputLimit(scopeId, 'agent')).toThrow('policy');
     expect(() => scopes?.resolveStepType(scopeId, 'agent')).toThrow('definition');
     expect(() => scopes?.getRunDefinitionFacts(scopeId)).toThrow('definition facts');
-    const releasedScope = lease.openScope({}, state, limits, types, expectedDefinitionFacts);
+    const releasedScope = lease.openScope(
+      {},
+      {
+        runState: state,
+        stepOutputLimits: limits,
+        stepTypes: types,
+        definitionFacts: expectedDefinitionFacts,
+      }
+    );
     await lease.release();
     expect(() => scopes?.getRunDefinitionFacts(releasedScope)).toThrow('definition facts');
   } finally {
@@ -748,3 +757,94 @@ it('owns run sidecars and admissions only on coordinator, and clears them when a
     await service.stop();
   }
 });
+
+it('lets a capability store trusted facts on an open scope after the fact', async () => {
+  const service = createService();
+  let scopes: ScopeLookup | undefined;
+  let writer: ScopeFactsWriter | undefined;
+  service.bind(EchoToken, (lookup, facts) => {
+    scopes = lookup;
+    writer = facts;
+    return new Echo();
+  });
+  await service.start();
+  const host = await hostLease(service, logger, 'in_process')('demo');
+  try {
+    if (!scopes || !writer) throw new Error('Coordinator binding missing');
+    const scopeId = host.openScope({ request: true });
+    expect(() => scopes?.getRunState(scopeId)).toThrow('scope');
+    const admittedChildren = new Set(['restored']);
+    writer.setFacts(scopeId, {
+      runState: {
+        workflowRunId: 'run',
+        workflowId: 'workflow',
+        workflowName: 'Persisted',
+        spaceId: 'space',
+        admittedChildren,
+      },
+      stepTypes: new Map([['agent', 'ai.agent']]),
+    });
+    admittedChildren.add('not-admitted');
+    expect(scopes.getRunState(scopeId).workflowRunId).toBe('run');
+    expect(scopes.getRunState(scopeId).admittedChildren).toEqual(new Set(['restored']));
+    expect(scopes.resolveStepType(scopeId, 'agent')).toBe('ai.agent');
+    expect(() => writer?.setFacts('unknown', {})).toThrow('scope');
+    host.closeScope(scopeId);
+    expect(() => scopes?.getRunState(scopeId)).toThrow('scope');
+  } finally {
+    await host.release();
+    await service.stop();
+  }
+});
+
+it.each(['worker_thread', 'in_process'] as const)(
+  'kills a %s host mid-call, aborts its scopes and keeps its last usage',
+  async (mode) => {
+    const service = createService();
+    let scopes: ScopeLookup | undefined;
+    service.bind(EchoToken, (lookup) => {
+      scopes = lookup;
+      return new Echo();
+    });
+    await service.start();
+    const host = await hostLease(
+      service,
+      logger,
+      mode
+    )<{
+      block(milliseconds: number): Promise<number>;
+      untilDisposed(): Promise<void>;
+    }>('demo');
+    try {
+      if (!scopes) throw new Error('Coordinator binding missing');
+      const scopeId = host.openScope({ request: true });
+      const signal = scopes.getAbortSignal(scopeId);
+      const usage = await host.connection.usage();
+      if (mode === 'worker_thread') {
+        expect(usage.cpuUserUs).toBeGreaterThanOrEqual(0);
+        expect(usage.heapUsedBytes).toBeGreaterThan(0);
+      } else {
+        // The run shares main, so there is no separate host to measure.
+        expect(usage).toEqual({});
+      }
+      // A thread can be killed while it spins. On main, a spin would block the test itself.
+      const call = mode === 'worker_thread' ? host.stub.block(30_000) : host.stub.untilDisposed();
+      const pending = call.then(
+        () => undefined,
+        (error: Error) => error
+      );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await host.connection.kill(new Error('killed by the test'));
+      expect(host.connection.alive()).toBe(false);
+      expect(host.connection.terminated.aborted).toBe(true);
+      expect(signal.aborted).toBe(true);
+      expect(() => host.getScope(scopeId)).toThrow();
+      expect(await pending).toBeInstanceOf(Error);
+      // A killed host still reports the last reading taken while it was alive.
+      expect(await host.connection.usage()).toEqual(usage);
+    } finally {
+      await host.release(true);
+      await service.stop();
+    }
+  }
+);

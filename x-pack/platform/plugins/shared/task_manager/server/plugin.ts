@@ -32,7 +32,6 @@ import {
   scheduleDeleteInactiveNodesTaskDefinition,
 } from './kibana_discovery_service/delete_inactive_nodes_task';
 import { KibanaDiscoveryService } from './kibana_discovery_service';
-import { RemoteHostManager } from './remote_hosts/remote_host_manager';
 import { TaskExecutionControlService } from './execution_control';
 import { TaskPollingLifecycle } from './polling_lifecycle';
 import type { TaskManagerConfig } from './config';
@@ -232,12 +231,6 @@ export class TaskManagerPlugin
       });
 
     setupSavedObjects(core.savedObjects);
-
-    // Task Manager owns remote host lifecycle for any graph a registered task type points at;
-    // Core only describes graphs and attaches the sessions this manager hands back.
-    core.remote.setHostManager(
-      (graphs) => new RemoteHostManager(graphs, this.definitions, this.logger)
-    );
 
     this.taskManagerId = this.initContext.env.instanceUuid;
 
