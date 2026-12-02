@@ -96,6 +96,12 @@ export interface RemoteHostUsage {
   readonly heapSizeLimitBytes?: number;
 }
 
+/** How a host ended: asked to close, killed by its owner, out of memory, or died on its own. */
+export interface RemoteHostExit {
+  readonly reason: 'closed' | 'killed' | 'oom' | 'crashed';
+  readonly detail?: string;
+}
+
 /**
  * A live remote host, however it was launched. Whoever launched it owns it: when it starts, how
  * many runs it serves and when it is killed are the owner's decisions.
@@ -110,6 +116,8 @@ export interface RemoteHostConnection {
   close(): Promise<void>;
   /** Immediate forced termination: terminates the thread or sends `SIGKILL` to the process. */
   kill(reason: Error): Promise<void>;
+  /** Why the host ended. `undefined` while it is still running. */
+  exit(): RemoteHostExit | undefined;
   /** Reads what the host has used. Resolves with what it could read once the host is gone. */
   usage(): Promise<RemoteHostUsage>;
 }

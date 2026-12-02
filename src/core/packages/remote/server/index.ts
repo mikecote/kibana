@@ -18,6 +18,7 @@ export type {
   RemoteRunState,
   RemoteRunDefinitionFacts,
   RemoteHostConnection,
+  RemoteHostExit,
   RemoteHostLaunch,
   RemoteHostOptions,
   RemoteHostUsage,

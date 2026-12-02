@@ -21,6 +21,7 @@ import type { ExecutionContextStart, Logger } from '@kbn/core/server';
 import type { FakeRequestEnricher } from '@kbn/core-security-server';
 import type { UsageCounter } from '@kbn/usage-collection-plugin/server';
 import { buildChildRequestEnricher, buildTaskFakeRequest } from './fake_request_factory';
+import type { WorkerTaskRunnerFactory } from './worker_task_runner';
 import type { Middleware } from '../lib/middleware';
 import type { Result } from '../lib/result_type';
 import { asErr, asOk, eitherAsync, isErr, isOk, mapErr, mapOk, unwrap } from '../lib/result_type';
@@ -146,6 +147,8 @@ type Opts = {
   apiKeyStrategy: ApiKeyStrategy;
   eventLogger: TaskEventLogger;
   enrichFakeRequest?: FakeRequestEnricher;
+  /** Builds the runner for a worker task. Absent where Task Manager does not run hosts. */
+  createWorkerTaskRunner?: WorkerTaskRunnerFactory;
 } & Pick<Middleware, 'beforeRun'>;
 
 export enum TaskRunResult {
@@ -207,6 +210,7 @@ export class TaskManagerRunner implements TaskRunner {
   private isCancelled = false;
   private scheduleAtRunStart?: IntervalSchedule | RruleSchedule;
   private readonly enrichFakeRequest?: FakeRequestEnricher;
+  private readonly createWorkerTaskRunner?: WorkerTaskRunnerFactory;
   private taskRunEventCustomFields?: Record<string, unknown>;
 
   /**
@@ -235,6 +239,7 @@ export class TaskManagerRunner implements TaskRunner {
     apiKeyStrategy,
     eventLogger,
     enrichFakeRequest,
+    createWorkerTaskRunner,
   }: Opts) {
     this.instance = asPending(sanitizeInstance(instance));
     this.definitions = definitions;
@@ -256,6 +261,7 @@ export class TaskManagerRunner implements TaskRunner {
     this.apiKeyStrategy = apiKeyStrategy;
     this.eventLogger = eventLogger;
     this.enrichFakeRequest = enrichFakeRequest;
+    this.createWorkerTaskRunner = createWorkerTaskRunner;
   }
 
   /**
@@ -535,13 +541,25 @@ export class TaskManagerRunner implements TaskRunner {
 
           const abortController = new AbortController();
 
-          this.task = definition.createTaskRunner({
-            taskInstance: sanitizedTaskInstance,
-            ...(runAs ? { runAs } : { fakeRequest, enrichRequest }),
-            signal: abortController.signal,
-            executionUuid: this.uuid,
-            setCustomTaskRunEventFields: this.setCustomTaskRunEventFields,
-          });
+          // A worker task runs in a host Task Manager owns. Every other run, including one that
+          // uses a service account, calls `createTaskRunner` as before.
+          this.task =
+            definition.worker && !runAs && fakeRequest && this.createWorkerTaskRunner
+              ? this.createWorkerTaskRunner({
+                  worker: definition.worker,
+                  taskInstance: sanitizedTaskInstance,
+                  fakeRequest,
+                  signal: abortController.signal,
+                  executionUuid: this.uuid,
+                  setCustomTaskRunEventFields: this.setCustomTaskRunEventFields,
+                })
+              : definition.createTaskRunner({
+                  taskInstance: sanitizedTaskInstance,
+                  ...(runAs ? { runAs } : { fakeRequest, enrichRequest }),
+                  signal: abortController.signal,
+                  executionUuid: this.uuid,
+                  setCustomTaskRunEventFields: this.setCustomTaskRunEventFields,
+                });
 
           const originalTaskCancel = this.task.cancel;
 

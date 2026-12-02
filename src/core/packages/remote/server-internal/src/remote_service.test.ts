@@ -835,6 +835,7 @@ it.each(['worker_thread', 'in_process'] as const)(
       );
       await new Promise((resolve) => setTimeout(resolve, 50));
       await host.connection.kill(new Error('killed by the test'));
+      expect(host.connection.exit()).toEqual({ reason: 'killed' });
       expect(host.connection.alive()).toBe(false);
       expect(host.connection.terminated.aborted).toBe(true);
       expect(signal.aborted).toBe(true);

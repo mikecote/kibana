@@ -52,6 +52,7 @@ export {
 } from './task_running';
 
 export type { DecoratedError } from './task_running';
+export type { TaskRunScope } from './task_hosts/task_run_scope';
 
 export type {
   RunNowResult,

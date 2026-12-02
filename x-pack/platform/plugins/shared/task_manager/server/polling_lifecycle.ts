@@ -58,6 +58,7 @@ import { createTaskPoller, PollingError, PollingErrorType } from './polling';
 import { TaskPool, TaskPoolRunResult } from './task_pool';
 import type { TaskRunner } from './task_running';
 import { TaskManagerRunner } from './task_running';
+import type { WorkerTaskRunnerFactory } from './task_running/worker_task_runner';
 import type { TaskStore } from './task_store';
 import type { ApiKeyStrategy } from './api_key_strategy';
 import { identifyEsError, isEsCannotExecuteScriptError } from './lib/identify_es_error';
@@ -103,6 +104,8 @@ export interface TaskPollingLifecycleOpts {
   apiKeyStrategy: ApiKeyStrategy;
   eventLogger: TaskEventLogger;
   enrichFakeRequest?: FakeRequestEnricher;
+  /** Builds the runner for a worker task, which runs in a host Task Manager owns. */
+  createWorkerTaskRunner?: WorkerTaskRunnerFactory;
   /** Requests extra claim cycles; ignored during Elasticsearch backpressure and its recovery. */
   claimNudgeService?: TaskManagerClaimNudgeService;
 }
@@ -153,6 +156,7 @@ export class TaskPollingLifecycle implements ITaskEventEmitter<TaskLifecycleEven
   private apiKeyStrategy: ApiKeyStrategy;
   private currentTmUtilization$ = new BehaviorSubject<number>(0);
   private enrichFakeRequest?: FakeRequestEnricher;
+  private createWorkerTaskRunner?: WorkerTaskRunnerFactory;
 
   private eventLogger: TaskEventLogger;
 
@@ -177,6 +181,7 @@ export class TaskPollingLifecycle implements ITaskEventEmitter<TaskLifecycleEven
     apiKeyStrategy,
     eventLogger,
     enrichFakeRequest,
+    createWorkerTaskRunner,
     claimNudgeService,
   }: TaskPollingLifecycleOpts) {
     this.logger = logger;
@@ -189,6 +194,7 @@ export class TaskPollingLifecycle implements ITaskEventEmitter<TaskLifecycleEven
     this.apiKeyStrategy = apiKeyStrategy;
     this.executionControlService = executionControlService;
     this.enrichFakeRequest = enrichFakeRequest;
+    this.createWorkerTaskRunner = createWorkerTaskRunner;
     const { poll_interval: pollInterval, claim_strategy: claimStrategy } = config;
     this.currentPollInterval = pollInterval;
     this.eventLogger = eventLogger;
@@ -475,6 +481,7 @@ export class TaskPollingLifecycle implements ITaskEventEmitter<TaskLifecycleEven
       apiKeyStrategy: this.apiKeyStrategy,
       eventLogger: this.eventLogger,
       enrichFakeRequest: this.enrichFakeRequest,
+      createWorkerTaskRunner: this.createWorkerTaskRunner,
     });
   };
 

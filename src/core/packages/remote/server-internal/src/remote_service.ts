@@ -25,6 +25,7 @@ import type { Logger } from '@kbn/logging';
 import type { ServiceToken } from '@kbn/core-di';
 import type {
   RemoteHostConnection,
+  RemoteHostExit,
   RemoteHostLaunch,
   RemoteHostMode,
   RemoteRegistration,
@@ -436,6 +437,7 @@ export class RemoteService implements RemoteSetup {
     transportTerminated.addEventListener('abort', propagate, { once: true });
     if (transportTerminated.aborted) propagate();
     let alive = true;
+    let exit: RemoteHostExit | undefined;
     let disposing = false;
     let disposed: Promise<void> | undefined;
     const dispose = (): Promise<void> => {
@@ -468,8 +470,15 @@ export class RemoteService implements RemoteSetup {
       stub,
       terminated: terminated.signal,
       alive: () => alive,
-      close: dispose,
-      kill: () => dispose(),
+      close: () => {
+        exit ??= { reason: 'closed' };
+        return dispose();
+      },
+      kill: () => {
+        exit ??= { reason: 'killed' };
+        return dispose();
+      },
+      exit: () => exit,
       // The run shares main, so there is no separate host to measure.
       usage: async () => ({}),
     };

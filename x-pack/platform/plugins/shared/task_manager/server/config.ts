@@ -93,6 +93,36 @@ const validateDuration = (duration: string) => {
     return `string is not a valid duration: ${duration}`;
   }
 };
+/** Where worker tasks run, and how their hosts are kept. */
+export const taskExecutionSchema = schema.object({
+  /* `in_process` runs them on main over a loopback session, the others in a host. */
+  mode: schema.oneOf(
+    [
+      schema.literal('in_process'),
+      schema.literal('worker_thread'),
+      schema.literal('child_process'),
+    ],
+    { defaultValue: 'in_process' }
+  ),
+  /* By task type: tasks one host runs at once. 1 when a type is not listed. */
+  tasks_per_host: schema.recordOf(schema.string(), schema.number({ min: 1 }), {
+    defaultValue: {},
+  }),
+  /* Idle hosts kept ready per graph. 0 starts a host on demand. */
+  warm_hosts: schema.number({ min: 0, defaultValue: 1 }),
+  /* Runs a host serves in its life. 1 ends it after its first run. */
+  max_runs_per_host: schema.number({ min: 1, defaultValue: 1 }),
+  /* V8 old-space ceiling per host, in MiB. */
+  max_heap_mb: schema.number({ min: 64, defaultValue: 1024 }),
+});
+
+export type TaskExecutionConfig = TypeOf<typeof taskExecutionSchema>;
+
+/** The configured values with every default applied. */
+export const resolveTaskExecutionConfig = (config: {
+  task_execution?: Partial<TaskExecutionConfig>;
+}): TaskExecutionConfig => taskExecutionSchema.validate(config.task_execution ?? {});
+
 export const configSchema = schema.object(
   {
     allow_reading_invalid_state: schema.boolean({ defaultValue: true }),
@@ -199,6 +229,8 @@ export const configSchema = schema.object(
       }),
       default: taskExecutionFailureThresholdSchema,
     }),
+    /* Where worker tasks (task types that declare `worker`) run. Defaults apply when it is absent. */
+    task_execution: schema.maybe(taskExecutionSchema),
     /* How often, in milliseconds, the task manager will look for more work. */
     poll_interval: schema.number({
       defaultValue: MGET_DEFAULT_POLL_INTERVAL,
