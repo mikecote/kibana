@@ -59,6 +59,8 @@ const INHERITED_ENV = [
   'KBN_REMOTE_MODULE_LOG',
   'KBN_REMOTE_WIRE_LOG',
   'KBN_REMOTE_MESSAGE_DELAY_MS',
+  // Enables the test-only `test.bench` step in the host, for measurements.
+  'KBN_REMOTE_ENABLE_TEST_STEPS',
 ];
 
 /**

@@ -301,6 +301,36 @@ describe('WorkerTaskRunner', () => {
       }
     });
 
+    it('keeps how the run ended when a usage sample was still in flight', async () => {
+      const t = await setup('worker_thread');
+      try {
+        const { runner, run } = t.runnerFor('spin');
+        const original = t.hosts.acquire.bind(t.hosts);
+        // Usage reads that take longer than the run takes to end, as they do on a busy machine.
+        jest.spyOn(t.hosts, 'acquire').mockImplementation(async (...args) => {
+          const lease = await original(...args);
+          const usage = lease.usage.bind(lease);
+          return {
+            ...lease,
+            usage: async () => {
+              await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+              return usage();
+            },
+          };
+        });
+        const running = run();
+        await waitFor(() => t.hosts.snapshot().some((host) => host.active === 1));
+        await new Promise((resolveWait) => setTimeout(resolveWait, 150));
+        await runner.cancel();
+        await running;
+        await new Promise((resolveWait) => setTimeout(resolveWait, 600));
+        const [event] = t.taskRunEvents();
+        expect(event.kibana.task.data.worker.host_end).toBe('killed');
+      } finally {
+        await t.stop();
+      }
+    });
+
     it('fails the run with the reason when the host exits mid-run', async () => {
       const t = await setup('worker_thread');
       try {

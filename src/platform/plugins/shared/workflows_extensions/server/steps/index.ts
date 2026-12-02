@@ -19,6 +19,7 @@ import {
   dataRegexReplaceStepDefinition,
   dataStringifyJsonStepDefinition,
 } from './data';
+import { testBenchStepDefinition } from './data/test_bench_step';
 import type { ServerStepRegistry } from '../step_registry/step_registry';
 
 export const registerInternalStepDefinitions = (serverStepRegistry: ServerStepRegistry) => {
@@ -32,4 +33,8 @@ export const registerInternalStepDefinitions = (serverStepRegistry: ServerStepRe
   serverStepRegistry.register(dataConcatStepDefinition);
   serverStepRegistry.register(dataParseJsonStepDefinition);
   serverStepRegistry.register(dataStringifyJsonStepDefinition);
+  // Test only: lets measurements put a workflow in a CPU- or memory-bound state.
+  if (process.env.KBN_REMOTE_ENABLE_TEST_STEPS === '1') {
+    serverStepRegistry.register(testBenchStepDefinition);
+  }
 };

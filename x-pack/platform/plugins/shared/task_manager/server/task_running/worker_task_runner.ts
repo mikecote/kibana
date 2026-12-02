@@ -66,6 +66,8 @@ export class WorkerTaskRunner implements CancellableTask {
   private lease?: HostLease;
   private scopeId?: string;
   private cancelled = false;
+  /** Set once the run is over, so a sample still in flight cannot overwrite how it ended. */
+  private ended = false;
   private taskFields: Record<string, unknown> = {};
   private usage: RemoteHostUsage = {};
 
@@ -115,9 +117,11 @@ export class WorkerTaskRunner implements CancellableTask {
         (lease.root as WorkerTaskRoot).runTask(request),
         hostEnded,
       ]);
+      this.ended = true;
       await this.sample('returned');
       return this.toRunResult(result);
     } catch (error) {
+      this.ended = true;
       const exit = await this.hostExit(lease);
       await this.sample(exit && exit.reason !== 'closed' ? exit.reason : 'returned');
       if (this.cancelled) throw this.cancelledError();
@@ -189,7 +193,7 @@ export class WorkerTaskRunner implements CancellableTask {
 
   private publish(end: HostEnd): void {
     const { lease, usage } = this;
-    if (!lease) return;
+    if (!lease || (this.ended && end === 'running')) return;
     this.opts.setCustomTaskRunEventFields({
       ...this.taskFields,
       worker: {
