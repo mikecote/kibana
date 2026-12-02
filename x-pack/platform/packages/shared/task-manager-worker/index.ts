@@ -15,4 +15,11 @@ export type {
   WorkerTaskRunError,
   TaskRunHostApi,
 } from './src/contract';
-export { TaskRunHostToken } from './src/contract';
+import { createToken } from '@kbn/core-di';
+import type { TaskRunHostApi } from './src/contract';
+
+/**
+ * Declared here, not re-exported, because the remote bundle build reads a token's id statically
+ * from the module that creates it.
+ */
+export const TaskRunHostToken = createToken<TaskRunHostApi>('taskManager.runHost');

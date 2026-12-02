@@ -74,7 +74,7 @@ it('bounds first-use SDK client construction and original token tracking in the 
       manifests: discoverRemoteManifests(resolve(__dirname, '../../..')),
       graph: {
         id: 'workflows',
-        root: 'workflows.executor',
+        root: 'workflows.taskRoot',
         dependencies: ['workflows.stepCatalog'],
         contributions: ['workflows.step', 'workflows.connector'],
       },
@@ -114,7 +114,7 @@ it('keeps all four legacy types within the unchanged 2MiB real-execution heap ce
       manifests: discoverRemoteManifests(resolve(__dirname, '../../..')),
       graph: {
         id: 'workflows',
-        root: 'workflows.executor',
+        root: 'workflows.taskRoot',
         dependencies: ['workflows.stepCatalog'],
         contributions: ['workflows.step', 'workflows.connector'],
       },

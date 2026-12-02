@@ -7,7 +7,7 @@
 
 import type { ScopeLookup } from '@kbn/core-remote-server';
 import type { TaskRunHostApi } from '@kbn/task-manager-worker';
-import type { TaskRunScope } from '../task_hosts/task_run_scope';
+import { getTaskRunScope } from '../task_hosts/task_run_scope';
 
 /** The `taskManager.runHost` capability. Every method takes the `scopeId` of the run first. */
 export class TaskRunHost implements TaskRunHostApi {
@@ -17,6 +17,6 @@ export class TaskRunHost implements TaskRunHostApi {
     scopeId: string,
     fields: Record<string, unknown>
   ): Promise<void> {
-    this.scopes.get<TaskRunScope>(scopeId).setCustomTaskRunEventFields(fields);
+    getTaskRunScope(this.scopes.get(scopeId)).setCustomTaskRunEventFields(fields);
   }
 }

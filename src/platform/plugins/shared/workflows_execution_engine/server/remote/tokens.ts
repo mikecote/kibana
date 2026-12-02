@@ -10,6 +10,7 @@
 import type { ElasticsearchClient } from '@kbn/core/server';
 import { createToken } from '@kbn/core-di';
 import type { HttpSelfClientDispatchConfig, HttpSelfRunCredential } from '@kbn/core-http-server';
+import type { WorkerTaskRoot } from '@kbn/task-manager-worker';
 import type {
   EsWorkflow,
   EsWorkflowExecution,
@@ -152,6 +153,8 @@ export const WorkflowConnectorKind = createToken<unknown>('workflows.connector')
 export const WorkflowStorageToken = createToken<WorkflowStorageApi>('workflows.storage');
 export const WorkflowLogToken = createToken<WorkflowLogApi>('workflows.log');
 export const WorkflowExecutorToken = createToken<WorkflowExecutorApi>('workflows.executor');
+/** The graph root: runs a worker task from `openRun` to `closeRun` around the executor. */
+export const WorkflowTaskRootToken = createToken<WorkerTaskRoot>('workflows.taskRoot');
 
 export interface WorkflowDispatchCredentials {
   readonly node: string;
@@ -166,10 +169,43 @@ export interface WorkflowDataPlaneApi {
   user(scopeId: string): ElasticsearchClient;
 }
 
+/** What the host needs to start a run: the run request without its scope and credentials. */
+export type WorkflowRunStart = Omit<WorkflowRunRequest, 'scopeId' | 'credentials'>;
+
+/** What `openRun` returns: the engine loop to run, or the result when none is to run. */
+export type WorkflowOpenedRun =
+  | { readonly start: WorkflowRunStart }
+  | { readonly done: WorkflowTaskCompletion };
+
+/** How the host's side of the run ended, reported with `closeRun`. */
+export type WorkflowRunEnd =
+  | { readonly outcome: WorkflowRunOutcome }
+  | { readonly error: { readonly message: string; readonly stack?: string } };
+
+/** What Task Manager is told once the run is over. */
+export interface WorkflowTaskCompletion {
+  /** A dormant queued `workflow:run` task is deleted by Task Manager after it is handled. */
+  readonly shouldDeleteTask?: boolean;
+  /** ISO date Task Manager runs the task again, for a resume that was asked to try later. */
+  readonly runAt?: string;
+}
+
 export type WorkflowControlApi = Pick<WorkflowStorageApi, 'scheduleResume' | 'executeConnector'> & {
   persistence(): Promise<WorkflowStorageApi | null>;
   info(message: string): void | Promise<void>;
   initializeLogs(): Promise<void>;
+  /**
+   * The host's first call for a task run. Everything that has to happen on main before the engine
+   * loop runs happens here: the license check, interrupted-run recovery, the access check, queued
+   * and event-driven handling, the start barrier and the run's trusted facts.
+   */
+  openRun(scopeId: string): Promise<WorkflowOpenedRun>;
+  /**
+   * The host's last call: reports how the engine loop ended. Everything that has to happen on
+   * main after it runs here: the failed-execution event, resume scheduling, parent wake-up,
+   * metering and the task's event fields.
+   */
+  closeRun(scopeId: string, end: WorkflowRunEnd): Promise<WorkflowTaskCompletion>;
 };
 
 export const WorkflowDataPlaneToken = createToken<WorkflowDataPlaneApi>('workflows.dataPlane');

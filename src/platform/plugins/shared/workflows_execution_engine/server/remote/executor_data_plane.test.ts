@@ -24,7 +24,7 @@ const credentials = {
 
 beforeEach(() => jest.clearAllMocks());
 
-it('binds distinct dispatch identities, enforces one active worker lease and releases client references', async () => {
+it('binds distinct dispatch identities and releases client references', async () => {
   const data = new ExecutorDataPlane();
   await data.open('run', credentials);
   expect(data.internal('run')).not.toBe(data.user('run'));
@@ -32,27 +32,39 @@ it('binds distinct dispatch identities, enforces one active worker lease and rel
     { authorization: 'Basic internal', 'x-elastic-product-origin': 'kibana' },
     { authorization: 'ApiKey scoped', 'x-elastic-product-origin': 'kibana' },
   ]);
-  await expect(data.open('other', credentials)).rejects.toThrow('active workflow lease');
   await data.close('run');
   expect(mockClose).toHaveBeenCalledTimes(2);
   expect(() => data.user('run')).toThrow('scope is closed');
-  expect(() => data.internal()).toThrow('No unique active workflow lease');
+  expect(() => data.internal()).toThrow('No active workflow run');
   await data.open('next', credentials);
   await data.close('next');
   expect(Client).toHaveBeenCalledTimes(4);
   expect(mockClose).toHaveBeenCalledTimes(4);
 });
 
+it('keeps the clients of runs that share a host apart, and releases each on its own', async () => {
+  const data = new ExecutorDataPlane();
+  await Promise.all([data.open('first', credentials), data.open('second', credentials)]);
+  expect(data.user('first')).not.toBe(data.user('second'));
+  expect(data.internal('first')).not.toBe(data.internal('second'));
+  await data.close('first');
+  expect(() => data.user('first')).toThrow('scope is closed');
+  expect(data.user('second')).toBeDefined();
+  // Without a scope, another run's internal client serves.
+  expect(data.internal()).toBe(data.internal('second'));
+  await data.close('second');
+  expect(mockClose).toHaveBeenCalledTimes(4);
+});
+
+it('refuses to open the same scope twice', async () => {
+  const data = new ExecutorDataPlane();
+  await data.open('run', credentials);
+  await expect(data.open('run', credentials)).rejects.toThrow('already has open clients');
+  await data.close('run');
+});
+
 it('refuses missing credentials before loading or constructing clients', async () => {
   const data = new ExecutorDataPlane();
   await expect(data.open('run')).rejects.toThrow('separate internal and run-user');
   expect(Client).not.toHaveBeenCalled();
-});
-
-it('reserves the worker lease before awaiting the first lazy client import', async () => {
-  const data = new ExecutorDataPlane();
-  const first = data.open('first', credentials);
-  await expect(data.open('second', credentials)).rejects.toThrow('active workflow lease');
-  await first;
-  await data.close('first');
 });

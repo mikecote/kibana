@@ -18,7 +18,7 @@ const main = async (): Promise<void> => {
     manifests: discoverRemoteManifests(process.cwd()),
     graph: {
       id,
-      root: 'workflows.executor',
+      root: 'workflows.taskRoot',
       dependencies: ['workflows.stepCatalog'],
       contributions: ['workflows.step', 'workflows.connector', 'core.savedObjects.types'],
     },

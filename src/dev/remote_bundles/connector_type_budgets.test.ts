@@ -24,7 +24,7 @@ it('bounds first business execution of each registered spec and the shared MCP c
       manifests: discoverRemoteManifests(resolve(__dirname, '../../..')),
       graph: {
         id: 'workflows',
-        root: 'workflows.executor',
+        root: 'workflows.taskRoot',
         dependencies: ['workflows.stepCatalog'],
         contributions: ['workflows.step', 'workflows.connector'],
       },

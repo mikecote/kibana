@@ -30,7 +30,7 @@ it('measures the real workflow bundle and bounds the idle host without loading s
       manifests: discoverRemoteManifests(resolve(__dirname, '../../..')),
       graph: {
         id: 'workflows',
-        root: 'workflows.executor',
+        root: 'workflows.taskRoot',
         dependencies: ['workflows.stepCatalog'],
         contributions: ['workflows.step', 'workflows.connector'],
       },

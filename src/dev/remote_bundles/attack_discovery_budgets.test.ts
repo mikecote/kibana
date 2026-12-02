@@ -22,7 +22,7 @@ it('bounds original attack-discovery validation algorithms without loading coord
       manifests: discoverRemoteManifests(resolve(__dirname, '../../..')),
       graph: {
         id: 'workflows',
-        root: 'workflows.executor',
+        root: 'workflows.taskRoot',
         dependencies: ['workflows.stepCatalog'],
         contributions: ['workflows.step', 'workflows.connector'],
       },
@@ -68,7 +68,7 @@ it('bounds remaining original attack-discovery thin handlers without loading ove
       manifests: discoverRemoteManifests(resolve(__dirname, '../../..')),
       graph: {
         id: 'workflows',
-        root: 'workflows.executor',
+        root: 'workflows.taskRoot',
         dependencies: ['workflows.stepCatalog'],
         contributions: ['workflows.step', 'workflows.connector'],
       },
@@ -154,7 +154,7 @@ it('bounds shared esqlParser and the original native retrieval first ES response
       manifests: [...discoverRemoteManifests(resolve(__dirname, '../../..')), probes],
       graph: {
         id: 'workflows',
-        root: 'workflows.executor',
+        root: 'workflows.taskRoot',
         dependencies: ['workflows.stepCatalog'],
         contributions: ['workflows.step', 'workflows.connector', 'workflows.esqlParserProbe'],
       },

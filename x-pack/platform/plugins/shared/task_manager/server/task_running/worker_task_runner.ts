@@ -17,7 +17,7 @@ import type {
 import type { CancellableTask, ConcreteTaskInstance, RunResult } from '../task';
 import { workerTaskCredentials } from '../task_hosts/credentials';
 import type { HostLease, TaskHosts } from '../task_hosts/task_hosts';
-import type { TaskRunScope } from '../task_hosts/task_run_scope';
+import { registerTaskRunScope, type TaskRunScope } from '../task_hosts/task_run_scope';
 import {
   createRetryableError,
   createTaskRunError,
@@ -90,7 +90,7 @@ export class WorkerTaskRunner implements CancellableTask {
           this.publish('running');
         },
       };
-      const scopeId = lease.openScope(scope);
+      const scopeId = lease.openScope(registerTaskRunScope(scope));
       this.scopeId = scopeId;
       const request: WorkerTaskRunRequest = {
         scopeId,

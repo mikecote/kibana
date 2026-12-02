@@ -393,7 +393,7 @@ const bootKibana = async ({
           : {}),
       },
       'workflowsExecutionEngine.remoteExecution.enabled': backend !== 'baseline',
-      'core.remote.backend': backend === 'baseline' ? 'child_process' : backend,
+      'xpack.task_manager.task_execution.mode': backend === 'baseline' ? 'in_process' : backend,
     })
   );
   const hook = join(directory, 'preload.cjs');
@@ -1100,7 +1100,7 @@ export const runBigWorkflowMeasurements = async (): Promise<void> => {
       manifests: discoverRemoteManifests(process.cwd()),
       graph: {
         id: 'workflows',
-        root: 'workflows.executor',
+        root: 'workflows.taskRoot',
         dependencies: ['workflows.stepCatalog'],
         contributions: ['workflows.step', 'workflows.connector', 'core.savedObjects.types'],
       },

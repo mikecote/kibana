@@ -5,8 +5,6 @@
  * 2.0.
  */
 
-import { createToken } from '@kbn/core-di';
-
 /**
  * Declared on a task definition. `createTaskRunner` stays and serves the runs that are not
  * routed to a host.
@@ -85,5 +83,3 @@ export interface TaskRunHostApi {
   /** Adds fields to this run's `task-run` event, under `kibana.task.data`. */
   setCustomTaskRunEventFields(scopeId: string, fields: Record<string, unknown>): Promise<void>;
 }
-
-export const TaskRunHostToken = createToken<TaskRunHostApi>('taskManager.runHost');
