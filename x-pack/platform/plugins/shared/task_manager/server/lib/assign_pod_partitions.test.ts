@@ -6,7 +6,11 @@
  */
 
 import { DEFAULT_KIBANAS_PER_PARTITION } from '../config';
-import { assignPodPartitions, getPartitionMap } from './assign_pod_partitions';
+import {
+  assignDesignatedPartitions,
+  assignPodPartitions,
+  getPartitionMap,
+} from './assign_pod_partitions';
 describe('assignPodPartitions', () => {
   test('two pods', () => {
     const allPods = ['foo', 'bar'];
@@ -164,5 +168,49 @@ describe('assignPodPartitions', () => {
       9,
     ]
   `);
+  });
+});
+
+describe('assignDesignatedPartitions', () => {
+  const partitions = Array.from({ length: 256 }, (_, i) => i);
+  const designated = (podNames: string[], kibanasPerPartition = 2) =>
+    podNames.map((podName) =>
+      assignDesignatedPartitions({ kibanasPerPartition, podName, podNames, partitions })
+    );
+
+  test('every partition has exactly one designated owner', () => {
+    for (const nodeCount of [1, 2, 3, 4, 5, 7, 10, 50]) {
+      const podNames = Array.from({ length: nodeCount }, (_, i) => `pod-${i}`);
+      const all = designated(podNames).flat();
+      expect(all.length).toBe(partitions.length);
+      expect(new Set(all).size).toBe(partitions.length);
+    }
+  });
+
+  test('the designated owner is one of the partition owners', () => {
+    const podNames = ['a', 'b', 'c', 'd', 'e'];
+    const map = getPartitionMap({ kibanasPerPartition: 2, podNames, partitions });
+    podNames.forEach((podName) => {
+      for (const partition of assignDesignatedPartitions({
+        kibanasPerPartition: 2,
+        podName,
+        podNames,
+        partitions,
+      })) {
+        expect(map[partition]).toContain(podName);
+      }
+    });
+  });
+
+  test('designations are spread over all the nodes', () => {
+    for (const nodeCount of [2, 3, 4, 6, 8, 50]) {
+      const podNames = Array.from({ length: nodeCount }, (_, i) => `pod-${i}`);
+      const counts = designated(podNames).map((owned) => owned.length);
+      expect(Math.min(...counts)).toBeGreaterThan(0);
+    }
+  });
+
+  test('a single node owns every partition', () => {
+    expect(designated(['only'])[0].length).toBe(partitions.length);
   });
 });

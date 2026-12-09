@@ -42,6 +42,7 @@ import type {
   IntervalSchedule,
   PartialConcreteTaskInstance,
   RruleSchedule,
+  RunContext,
   SuccessfulRunResult,
   TaskCredential,
   TaskDefinition,
@@ -50,6 +51,8 @@ import type {
   TaskTypeGroup,
 } from '../task';
 import { isFailedRunResult, TaskStatus, TaskCost } from '../task';
+import { isInteractiveTask } from '../lib/get_effective_priority';
+import { getKeyShardId, getShardLimit } from '../lib/partition_routing';
 import type { TaskTypeDictionary } from '../task_type_dictionary';
 import {
   createTaskRunError,
@@ -107,6 +110,27 @@ export interface TaskRunner {
   isSameTask: (executionId: string) => boolean;
   isAdHocTaskAndOutOfAttempts: boolean;
   removeTask: () => Promise<void>;
+  /** Interactive tasks may use the capacity reserved for them. */
+  isInteractive?: boolean;
+  /** Set for tasks with a concurrency key, which count against the key's limit while they run. */
+  keyShard?: RunningKeyShard;
+  /** Ids of the tasks this runner runs, when it runs more than the one it's named after. */
+  memberIds?: string[];
+}
+
+/**
+ * What a runner needs from the batch it is part of.
+ */
+export interface BatchMemberCoordinator {
+  /** The task that stands in for the runner's own task: it waits for the batch's result for it */
+  createMemberTask: (context: RunContext) => CancellableTask;
+}
+
+export interface RunningKeyShard {
+  id: string;
+  key: string;
+  partition: number;
+  shardLimit: number;
 }
 
 export enum TaskRunningStage {
@@ -188,6 +212,7 @@ type CredentialCheck =
  */
 export class TaskManagerRunner implements TaskRunner {
   private task?: CancellableTask;
+  private batchCoordinator?: BatchMemberCoordinator;
   private instance: TaskRunningInstance;
   private definitions: TaskTypeDictionary;
   private logger: Logger;
@@ -307,6 +332,44 @@ export class TaskManagerRunner implements TaskRunner {
    */
   public get cost(): number {
     return this.instance.task.cost ?? this.definition?.cost ?? TaskCost.Normal;
+  }
+
+  /**
+   * How many times the task has been attempted, counting the current attempt once it is claimed.
+   */
+  public get attempts(): number {
+    return this.instance.task.attempts;
+  }
+
+  /**
+   * Makes this runner take part in a batch, which runs the work of all of its tasks together.
+   */
+  public joinBatch(coordinator: BatchMemberCoordinator) {
+    this.batchCoordinator = coordinator;
+  }
+
+  /**
+   * Whether the task is one a user is waiting on: instance priority, then the task type's
+   * priority, at or above UserInteractive.
+   */
+  public get isInteractive(): boolean {
+    return isInteractiveTask(this.instance.task, this.definitions);
+  }
+
+  /**
+   * The shard of the task's concurrency key this task counts against while it runs.
+   */
+  public get keyShard(): RunningKeyShard | undefined {
+    const { concurrency, partition } = this.instance.task;
+    if (!concurrency || partition == null) return undefined;
+    const shardLimit = getShardLimit(concurrency, partition);
+    if (shardLimit === undefined) return undefined;
+    return {
+      id: getKeyShardId(concurrency, partition),
+      key: concurrency.key,
+      partition,
+      shardLimit,
+    };
   }
 
   /**
@@ -530,13 +593,18 @@ export class TaskManagerRunner implements TaskRunner {
 
           const abortController = new AbortController();
 
-          this.task = definition.createTaskRunner({
+          const runContext: RunContext = {
             taskInstance: sanitizedTaskInstance,
             ...(runAs ? { runAs } : { fakeRequest, enrichRequest }),
             signal: abortController.signal,
             executionUuid: this.uuid,
             setCustomTaskRunEventFields: this.setCustomTaskRunEventFields,
-          });
+          };
+          // In a batch, the batch runs the work and this runner only does what is per task: the
+          // checks above, and saving the result of its task.
+          this.task = this.batchCoordinator
+            ? this.batchCoordinator.createMemberTask(runContext)
+            : definition.createTaskRunner(runContext);
 
           const originalTaskCancel = this.task.cancel;
 

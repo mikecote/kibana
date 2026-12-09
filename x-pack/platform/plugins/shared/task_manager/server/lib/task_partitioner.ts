@@ -7,7 +7,8 @@
 
 import type { Logger } from 'elastic-apm-node';
 import type { KibanaDiscoveryService } from '../kibana_discovery_service';
-import { assignPodPartitions } from './assign_pod_partitions';
+import { assignPodPartitions, assignDesignatedPartitions } from './assign_pod_partitions';
+import { MAX_PARTITIONS } from './partition_routing';
 
 function range(start: number, end: number) {
   const nums: number[] = [];
@@ -17,7 +18,7 @@ function range(start: number, end: number) {
   return nums;
 }
 
-export const MAX_PARTITIONS = 256;
+export { MAX_PARTITIONS };
 export const CACHE_INTERVAL = 10000;
 
 export interface TaskPartitionerConstructorOpts {
@@ -33,6 +34,7 @@ export class TaskPartitioner {
   private readonly logger: Logger;
   private kibanaDiscoveryService: KibanaDiscoveryService;
   private podPartitions: number[];
+  private designatedPartitions: number[];
   private podPartitionsLastUpdated: number;
 
   constructor(opts: TaskPartitionerConstructorOpts) {
@@ -41,6 +43,7 @@ export class TaskPartitioner {
     this.kibanasPerPartition = opts.kibanasPerPartition;
     this.kibanaDiscoveryService = opts.kibanaDiscoveryService;
     this.podPartitions = [];
+    this.designatedPartitions = [];
     this.podPartitionsLastUpdated = Date.now() - CACHE_INTERVAL;
     this.logger = opts.logger;
   }
@@ -57,6 +60,14 @@ export class TaskPartitioner {
     return this.podPartitions;
   }
 
+  /**
+   * The subset of this node's partitions where it is the one node that claims tasks with a
+   * concurrency key. Refreshed together with `getPartitions()`.
+   */
+  getDesignatedPartitions(): number[] {
+    return this.designatedPartitions;
+  }
+
   async getPartitions(): Promise<number[]> {
     const lastUpdated = new Date(this.podPartitionsLastUpdated).getTime();
     const now = Date.now();
@@ -66,6 +77,12 @@ export class TaskPartitioner {
       try {
         const allPodNames = await this.getAllPodNames();
         this.podPartitions = assignPodPartitions({
+          kibanasPerPartition: this.kibanasPerPartition,
+          podName: this.podName,
+          podNames: allPodNames,
+          partitions: this.allPartitions,
+        });
+        this.designatedPartitions = assignDesignatedPartitions({
           kibanasPerPartition: this.kibanasPerPartition,
           podName: this.podName,
           podNames: allPodNames,

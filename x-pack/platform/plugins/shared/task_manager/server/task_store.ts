@@ -8,7 +8,6 @@
 /*
  * This module contains helpers for managing the task manager storage layer.
  */
-import murmurhash from 'murmurhash';
 import { v4 } from 'uuid';
 import { Subject } from 'rxjs';
 import { omit, defaults, get } from 'lodash';
@@ -76,7 +75,7 @@ import type { TaskTypeDictionary } from './task_type_dictionary';
 import type { AdHocTaskCounter } from './lib/adhoc_task_counter';
 import { TaskValidator } from './task_validator';
 import { claimSort } from './queries/mark_available_tasks_as_claimed';
-import { MAX_PARTITIONS } from './lib/task_partitioner';
+import { computePartition } from './lib/partition_routing';
 import type { ErrorOutput } from './lib/bulk_operation_buffer';
 import { BulkUpdateError, MsearchError, getUnreadableTaskError } from './lib/errors';
 import { TASK_SO_NAME, INVALIDATE_API_KEY_SO_NAME } from './saved_objects';
@@ -127,9 +126,21 @@ export interface FetchResult {
   versionMap: Map<string, ConcreteTaskInstanceVersion>;
 }
 
+export interface ClaimCandidateSearchResult {
+  /** The candidates this search returned, in the order the search sorted them */
+  docs: TaskClaimCandidate[];
+  /** How many tasks matched the search, counted up to Elasticsearch's default of 10,000 */
+  total: number;
+  /** Time Elasticsearch spent on this search, in ms */
+  took: number;
+}
+
 export interface ClaimCandidateFetchResult {
+  /** The candidates of every search, merged and sorted by claim priority */
   docs: TaskClaimCandidate[];
   versionMap: Map<string, ConcreteTaskInstanceVersion>;
+  /** One entry per search, in the order they were passed in */
+  searches?: ClaimCandidateSearchResult[];
 }
 
 // The claim phase only needs metadata to version-check, cost and select candidates, and the
@@ -1694,6 +1705,7 @@ export class TaskStore {
 
     const versionMap = this.createVersionMap([]);
     let allTasks = new Array<TaskClaimCandidate>();
+    const searchResults: ClaimCandidateSearchResult[] = [];
 
     for (const response of responses) {
       if (response.status !== 200) {
@@ -1705,10 +1717,20 @@ export class TaskStore {
       const { hits } = response as estypes.MsearchMultiSearchItem<SavedObjectsRawDoc['_source']>;
       const { hits: tasks } = hits;
       this.addTasksToVersionMap(versionMap, tasks);
-      allTasks = allTasks.concat(this.filterClaimCandidates(tasks));
+      const candidates = this.filterClaimCandidates(tasks);
+      allTasks = allTasks.concat(candidates);
+      searchResults.push({
+        docs: candidates,
+        total: typeof hits.total === 'number' ? hits.total : (hits.total?.value ?? tasks.length),
+        took: (response as { took?: number }).took ?? 0,
+      });
     }
 
-    return { docs: claimSort(this.definitions, allTasks), versionMap };
+    return {
+      docs: claimSort(this.definitions, allTasks),
+      versionMap,
+      searches: searchResults,
+    };
   }
 
   public async search(opts: SearchOpts = {}, limitResponse: boolean = false): Promise<FetchResult> {
@@ -1915,7 +1937,7 @@ export function taskInstanceToAttributes(
     retryAt: (doc.retryAt && doc.retryAt.toISOString()) || null,
     runAt: (doc.runAt || new Date()).toISOString(),
     status: (doc as ConcreteTaskInstance).status || 'idle',
-    partition: doc.partition || murmurhash.v3(id) % MAX_PARTITIONS,
+    partition: computePartition(doc, id),
   } as SerializedConcreteTaskInstance;
 }
 

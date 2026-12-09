@@ -211,6 +211,7 @@ export class TaskScheduling {
     taskInstance: TaskInstanceWithDeprecatedFields,
     options?: ScheduleOptions
   ): Promise<ConcreteTaskInstance> {
+    assertValidConcurrency(taskInstance);
     const { runAs, ...taskInstanceWithoutRunAs } = taskInstance;
     const { taskInstance: modifiedTask } = await this.middleware.beforeSave({
       ...omit(options, 'apiKey', 'request', 'requestImmediateClaim'),
@@ -258,6 +259,7 @@ export class TaskScheduling {
     taskInstances: TaskInstanceWithDeprecatedFields[],
     options?: ScheduleOptions
   ): Promise<ConcreteTaskInstance[]> {
+    taskInstances.forEach(assertValidConcurrency);
     const traceparent =
       agent.currentTransaction && agent.currentTransaction.type !== 'request'
         ? agent.currentTraceparent
@@ -684,3 +686,14 @@ const addJitter = (interval?: string): { runAt: Date; scheduledAt: Date } | unde
   const runAt = new Date(now + Math.floor(Math.random() * (maximumRunAt - now) + 1));
   return { runAt, scheduledAt: runAt };
 };
+
+function assertValidConcurrency({ id, taskType, concurrency }: TaskInstanceWithDeprecatedFields) {
+  if (!concurrency) return;
+  if (!concurrency.key || !Number.isInteger(concurrency.limit) || concurrency.limit < 1) {
+    throw new Error(
+      `Invalid concurrency for task ${taskType}${
+        id ? ` "${id}"` : ''
+      }: key must not be empty and limit must be a positive integer`
+    );
+  }
+}

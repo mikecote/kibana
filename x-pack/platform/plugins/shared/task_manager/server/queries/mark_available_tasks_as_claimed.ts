@@ -292,3 +292,104 @@ export function tasksWithPartitions(partitions: number[]): estypes.QueryDslQuery
     },
   };
 }
+
+// Tasks with a concurrency key are claimed only by the designated owner of their partition. This
+// leaves them out everywhere else, so a node never has to look at (and be clogged by) tasks it
+// can't claim.
+export function keyedTasksOnlyOnPartitions(designatedPartitions: number[]): MustNotCondition {
+  return {
+    bool: {
+      must_not: [
+        {
+          bool: {
+            must: [{ exists: { field: 'task.concurrency.key' } }],
+            ...(designatedPartitions.length > 0
+              ? { must_not: [{ terms: { 'task.partition': designatedPartitions } }] }
+              : {}),
+          },
+        },
+      ],
+    },
+  };
+}
+
+// Leaves out the shards of a concurrency key that are at their limit on this node.
+export function tasksOfFullKeyShards(
+  shards: Array<{ key: string; partition: number }>
+): MustNotCondition {
+  return {
+    bool: {
+      must_not: shards.map(({ key, partition }) => ({
+        bool: {
+          filter: [
+            { term: { 'task.concurrency.key': key } },
+            { term: { 'task.partition': partition } },
+          ],
+        },
+      })),
+    },
+  };
+}
+
+// Matches exactly the tasks of a fairness group, see getTaskGroup().
+export function tasksOfGroup(group: string): estypes.QueryDslQueryContainer {
+  const id = group.slice(2);
+  switch (group[0]) {
+    case 'f':
+      return { term: { 'task.fairnessKey': id } };
+    case 'c':
+      return {
+        bool: {
+          filter: [{ term: { 'task.concurrency.key': id } }],
+          must_not: [{ exists: { field: 'task.fairnessKey' } }],
+        },
+      };
+    default:
+      return {
+        bool: {
+          filter: [{ term: { 'task.taskType': id } }],
+          must_not: [
+            { exists: { field: 'task.fairnessKey' } },
+            { exists: { field: 'task.concurrency.key' } },
+          ],
+        },
+      };
+  }
+}
+
+export const tasksOfGroups = (groups: string[]): estypes.QueryDslQueryContainer => ({
+  bool: { filter: [{ bool: { should: groups.map(tasksOfGroup), minimum_should_match: 1 } }] },
+});
+
+export const tasksNotOfGroups = (groups: string[]): MustNotCondition => ({
+  bool: { must_not: groups.map(tasksOfGroup) },
+});
+
+// Interactive tasks: the instance priority overrides the task type's, so a task type counts only
+// when the instance has no priority of its own.
+export function interactiveTasks(interactiveTaskTypes: string[]): estypes.QueryDslQueryContainer {
+  return {
+    bool: {
+      filter: [
+        {
+          bool: {
+            should: [
+              { range: { 'task.priority': { gte: TaskPriority.UserInteractive } } },
+              ...(interactiveTaskTypes.length > 0
+                ? [
+                    {
+                      bool: {
+                        filter: [{ terms: { 'task.taskType': interactiveTaskTypes } }],
+                        must_not: [{ exists: { field: 'task.priority' } }],
+                      },
+                    },
+                  ]
+                : []),
+            ],
+            minimum_should_match: 1,
+          },
+        },
+      ],
+    },
+  };
+}

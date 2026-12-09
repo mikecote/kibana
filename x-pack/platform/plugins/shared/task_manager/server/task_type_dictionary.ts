@@ -10,6 +10,7 @@ import type { Logger } from '@kbn/core/server';
 import type {
   TaskDefinition,
   TaskRunCreatorFunction,
+  BatchTaskRunCreatorFunction,
   TaskPriority,
   TaskCost,
   TaskTypeGroup,
@@ -119,6 +120,17 @@ export interface TaskRegisterDefinition {
   createTaskRunner: TaskRunCreatorFunction;
 
   /**
+   * Lets tasks of this type run together, up to `maxSize` in one run of `createBatchTaskRunner`,
+   * which is then required. `createTaskRunner` still runs a task that is on its own, for example
+   * when it is retrying after a failure, so one failing task doesn't take the others down with it.
+   * A batch uses `cost` (the cost of the task type by default) of the node's capacity, however many
+   * tasks it has. It also counts as one run against the limit of a concurrency key, as does a
+   * task that runs on its own. Can't be combined with `maxConcurrency`.
+   */
+  batch?: { maxSize: number; cost?: TaskCost };
+  createBatchTaskRunner?: BatchTaskRunCreatorFunction;
+
+  /**
    * Up to how many times the task should retry when it fails to run. This will
    * default to the global variable. The default value, if not specified, is 1.
    */
@@ -215,7 +227,14 @@ export class TaskTypeDictionary {
     }
 
     for (const taskType of taskTypesToRegister) {
-      if (taskDefinitions[taskType].maxConcurrency !== undefined) {
+      const { batch, createBatchTaskRunner, maxConcurrency } = taskDefinitions[taskType];
+      if (batch && typeof createBatchTaskRunner !== 'function') {
+        throw new Error(`Task type "${taskType}" has "batch" but no "createBatchTaskRunner".`);
+      }
+      if (batch && maxConcurrency !== undefined) {
+        throw new Error(`Task type "${taskType}" can't have both "batch" and "maxConcurrency".`);
+      }
+      if (maxConcurrency !== undefined) {
         if (!CONCURRENCY_ALLOW_LIST_BY_TASK_TYPE.includes(taskType)) {
           // maxConcurrency is designed to limit how many tasks of the same type a single Kibana
           // instance should run at a time. Meaning if you have 8 Kibanas running, you will still

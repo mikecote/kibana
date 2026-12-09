@@ -6470,3 +6470,37 @@ describe('TaskStore', () => {
     });
   });
 });
+
+describe('taskInstanceToAttributes partition', () => {
+  const instance = { taskType: 'foo', params: {}, state: {}, scope: [] };
+
+  test('spreads tasks over partitions by id', () => {
+    const { partition } = taskInstanceToAttributes(instance, 'some-id');
+    expect(partition).toBe(taskInstanceToAttributes(instance, 'some-id').partition);
+    expect(partition).toBeGreaterThanOrEqual(0);
+    expect(partition).toBeLessThan(256);
+  });
+
+  test('keeps partition 0, instead of computing a new one', () => {
+    expect(taskInstanceToAttributes({ ...instance, partition: 0 }, 'some-id').partition).toBe(0);
+  });
+
+  test('routes a task with a concurrency key by key', () => {
+    const concurrency = { key: 'connector-1', limit: 1 };
+    const partitions = new Set(
+      ['a', 'b', 'c', 'd'].map(
+        (id) => taskInstanceToAttributes({ ...instance, concurrency }, id).partition
+      )
+    );
+    expect(partitions.size).toBe(1);
+  });
+
+  test('stores the fairness key and the concurrency key', () => {
+    const attributes = taskInstanceToAttributes(
+      { ...instance, fairnessKey: 'space-a', concurrency: { key: 'k', limit: 3 } },
+      'some-id'
+    );
+    expect(attributes.fairnessKey).toBe('space-a');
+    expect(attributes.concurrency).toEqual({ key: 'k', limit: 3 });
+  });
+});
