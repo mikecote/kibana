@@ -5,6 +5,8 @@
  * 2.0.
  */
 
+import murmurhash from 'murmurhash';
+
 interface GetPartitionMapOpts {
   kibanasPerPartition: number;
   partitions: number[];
@@ -48,4 +50,28 @@ export function assignPodPartitions({
     }
   }
   return podPartitions;
+}
+
+/**
+ * Tasks with a concurrency key are only claimed by one designated owner per partition, so that
+ * node can enforce the partition's share of the key's limit without coordinating with others.
+ * The designated owner is picked among the partition's distinct owners with a hash of the
+ * partition, so designations spread evenly over nodes for any node count.
+ */
+export function assignDesignatedPartitions({
+  kibanasPerPartition,
+  podName,
+  podNames,
+  partitions,
+}: AssignPodPartitionsOpts): number[] {
+  const map = getPartitionMap({ kibanasPerPartition, podNames, partitions });
+  const designated: number[] = [];
+  for (const partition of partitions) {
+    const owners = Array.from(new Set(map[partition]));
+    if (owners.length === 0) continue;
+    if (owners[murmurhash.v3(`${partition}`) % owners.length] === podName) {
+      designated.push(partition);
+    }
+  }
+  return designated;
 }

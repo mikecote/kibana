@@ -188,4 +188,94 @@ describe('CostCapacity', () => {
       expect(leftoverTasks).toEqual(tasks);
     });
   });
+
+  describe('interactive reserve', () => {
+    const interactive = (overrides = {}) => mockTask({ isInteractive: true, ...overrides });
+    const pool = (reservedCapacity?: number, capacity = 10) =>
+      new CostCapacity({ capacity$: of(capacity), reservedCapacity, logger });
+
+    test('has no reserve by default', () => {
+      expect(pool().reservedCost).toBe(0);
+      expect(pool().availableGeneralCapacity(new Map())).toBe(20);
+    });
+
+    test('keeps the reserve out of the general capacity', () => {
+      const calculator = pool(3);
+      expect(calculator.reservedCost).toBe(6);
+      expect(calculator.availableGeneralCapacity(new Map())).toBe(14);
+    });
+
+    test('the reserve never leaves less than an ExtraLarge task needs', () => {
+      // capacity 5 is 10 cost, exactly an ExtraLarge task
+      expect(pool(3, 5).reservedCost).toBe(0);
+      // capacity 8 is 16 cost
+      expect(pool(10, 8).reservedCost).toBe(6);
+    });
+
+    test('tasks other than interactive ones use up the general capacity', () => {
+      const calculator = pool(3);
+      const tasksInPool = new Map([
+        ['1', { ...mockTask() }],
+        ['2', { ...mockTask() }],
+      ]);
+      expect(calculator.availableGeneralCapacity(tasksInPool)).toBe(10);
+      expect(calculator.availableCapacity(tasksInPool)).toBe(16);
+    });
+
+    test('interactive tasks use the reserve first, leaving the general capacity alone', () => {
+      const calculator = pool(3);
+      const tasksInPool = new Map([
+        ['1', { ...interactive() }],
+        ['2', { ...interactive() }],
+      ]);
+      expect(calculator.availableGeneralCapacity(tasksInPool)).toBe(14);
+      expect(calculator.availableCapacity(tasksInPool)).toBe(16);
+    });
+
+    test('interactive tasks beyond the reserve take general capacity', () => {
+      const calculator = pool(1);
+      const tasksInPool = new Map(
+        Array.from({ length: 5 }, (_, i) => [`${i}`, { ...interactive() }] as const)
+      );
+      // 10 used, reserve of 2 not needed for them: general is what is left
+      expect(calculator.availableGeneralCapacity(tasksInPool)).toBe(10);
+    });
+
+    test('is never negative', () => {
+      const calculator = pool(3);
+      const tasksInPool = new Map(
+        Array.from({ length: 10 }, (_, i) => [`${i}`, { ...mockTask() }] as const)
+      );
+      expect(calculator.availableGeneralCapacity(tasksInPool)).toBe(0);
+    });
+
+    test('the used percentage ignores the idle reserve', () => {
+      const calculator = pool(3);
+      const tasksInPool = new Map(
+        Array.from({ length: 7 }, (_, i) => [`${i}`, { ...mockTask() }] as const)
+      );
+      // all of the general capacity (14 of 20) is used
+      expect(calculator.usedCapacityPercentage(tasksInPool)).toBe(100);
+      expect(pool().usedCapacityPercentage(tasksInPool)).toBe(70);
+    });
+
+    test('only interactive tasks are placed in the reserve', () => {
+      const calculator = pool(3);
+      const general = [{ ...mockTask() }, { ...mockTask() }, { ...mockTask() }];
+      const urgent = [{ ...interactive() }, { ...interactive() }];
+      // 4 cost left in total, none of it general
+      const [toRun, leftOver] = calculator.determineTasksToRunBasedOnCapacity(
+        [...urgent, ...general],
+        4,
+        0
+      );
+      expect(toRun).toEqual(urgent);
+      expect(leftOver).toEqual(general);
+    });
+
+    test('does not hold tasks back when no general capacity is given', () => {
+      const [toRun] = pool(3).determineTasksToRunBasedOnCapacity([{ ...mockTask() }], 4);
+      expect(toRun).toHaveLength(1);
+    });
+  });
 });

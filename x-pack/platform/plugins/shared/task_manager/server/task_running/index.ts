@@ -7,3 +7,4 @@
 
 export * from './task_runner';
 export * from './errors';
+export * from './batch_task_runner';

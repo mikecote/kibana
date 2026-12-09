@@ -17,6 +17,8 @@ import type { ConcreteTaskInstance } from '../task';
 import { claimAvailableTasksMget } from './strategy_mget';
 import { CLAIM_STRATEGY_MGET } from '../config';
 import type { TaskPartitioner } from '../lib/task_partitioner';
+import type { ClaimLanes } from './lib/claim_lanes';
+import type { KeyShardUsage } from './lib/select_claim_candidates';
 
 export interface TaskClaimerOpts {
   getCapacity: (taskType?: string | undefined) => number;
@@ -31,6 +33,19 @@ export interface TaskClaimerOpts {
   taskMaxAttempts: Record<string, number>;
   logger: Logger;
   taskPartitioner: TaskPartitioner;
+  /**
+   * The part of the capacity that tasks other than interactive ones may use. The rest is
+   * reserved for interactive tasks. Defaults to all of the capacity.
+   */
+  generalCapacity?: number;
+  /** Claim only interactive tasks, because the general capacity is used up */
+  interactiveOnly?: boolean;
+  /** Running tasks per concurrency key shard on this node, by getKeyShardId() */
+  getRunningKeyShards?: () => Map<string, KeyShardUsage>;
+  /** What a node carries from one claim cycle to the next, see ClaimLanes */
+  lanes?: ClaimLanes;
+  /** Task groups share capacity equally instead of being claimed oldest first */
+  fairClaiming?: boolean;
 }
 
 export interface ClaimOwnershipResult {
@@ -41,6 +56,8 @@ export interface ClaimOwnershipResult {
     tasksLeftUnclaimed?: number;
     tasksErrors?: number;
     staleTasks?: number;
+    /** Tasks left out because their concurrency key was at its limit */
+    tasksLimited?: number;
   };
   docs: ConcreteTaskInstance[];
   timing?: TaskTiming;

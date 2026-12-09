@@ -28,6 +28,8 @@ import type { TaskPartitioner } from '../lib/task_partitioner';
 import { createWrappedLogger } from '../lib/wrapped_logger';
 import type { TaskExecutionControlState } from '../execution_control';
 import { DEFAULT_EXECUTION_CONTROL_STATE } from '../execution_control';
+import { ClaimLanes } from '../task_claimers/lib/claim_lanes';
+import type { KeyShardUsage } from '../task_claimers/lib/select_claim_candidates';
 
 export type { ClaimOwnershipResult } from '../task_claimers';
 export interface TaskClaimingOpts {
@@ -40,6 +42,13 @@ export interface TaskClaimingOpts {
   // Ids of individual tasks held back by configuration. Defaults to none.
   excludedTaskIds?: string[];
   getAvailableCapacity: (taskType?: string) => number;
+  // The part of the capacity that tasks other than interactive ones may use, when some is reserved
+  // for interactive tasks. Defaults to all of the capacity.
+  getGeneralCapacity?: () => number;
+  // Running tasks per concurrency key shard, by shard id. Defaults to none.
+  getRunningKeyShards?: () => Map<string, KeyShardUsage>;
+  // Share capacity equally between groups of tasks instead of claiming oldest first
+  fairClaiming?: boolean;
   taskPartitioner: TaskPartitioner;
   // Runtime task execution control (pause/resume). Defaults to unpaused.
   getExecutionControlState?: () => TaskExecutionControlState;
@@ -77,6 +86,10 @@ export type LimitedBatch = TaskClaimingBatch<BatchConcurrency.Limited, string>;
 
 export const TASK_MANAGER_MARK_AS_CLAIMED = 'mark-available-tasks-as-claimed';
 
+// While only the capacity reserved for interactive tasks is left, look for interactive tasks this
+// often (and right away when a claim nudge arrives), instead of on every poll.
+export const INTERACTIVE_PROBE_INTERVAL = 3000;
+
 export class TaskClaiming {
   public readonly errors$ = new Subject<Error>();
   public readonly maxAttempts: number;
@@ -85,6 +98,12 @@ export class TaskClaiming {
   private events$: Subject<TaskClaim>;
   private taskStore: TaskStore;
   private getAvailableCapacity: (taskType?: string) => number;
+  private readonly getGeneralCapacity?: () => number;
+  private readonly getRunningKeyShards?: () => Map<string, KeyShardUsage>;
+  private readonly claimLanes = new ClaimLanes();
+  private readonly fairClaiming: boolean;
+  private lastInteractiveProbe = 0;
+  private interactiveProbeRequested = false;
   private logger: Logger;
   private readonly taskClaimingBatchesByType: TaskClaimingBatches;
   private readonly taskMaxAttempts: Record<string, number>;
@@ -105,6 +124,9 @@ export class TaskClaiming {
     this.maxAttempts = opts.maxAttempts;
     this.taskStore = opts.taskStore;
     this.getAvailableCapacity = opts.getAvailableCapacity;
+    this.getGeneralCapacity = opts.getGeneralCapacity;
+    this.getRunningKeyShards = opts.getRunningKeyShards;
+    this.fairClaiming = opts.fairClaiming ?? false;
     this.logger = createWrappedLogger({ logger: opts.logger, tags: ['taskClaiming'] });
     this.taskClaimingBatchesByType = this.partitionIntoClaimingBatches(this.definitions);
     this.taskMaxAttempts = Object.fromEntries(this.normalizeMaxAttempts(this.definitions));
@@ -165,6 +187,14 @@ export class TaskClaiming {
     return this.events$;
   }
 
+  /**
+   * Asks the next claim cycle to look for interactive tasks even when this node has only
+   * the capacity reserved for them left, for example because a claim nudge arrived.
+   */
+  public requestInteractiveProbe() {
+    this.interactiveProbeRequested = true;
+  }
+
   public async claimAvailableTasksIfCapacityIsAvailable(
     claimingOptions: Omit<OwnershipClaimingOpts, 'size' | 'taskTypes'>
   ): Promise<Result<ClaimOwnershipResult, FillPoolResult>> {
@@ -177,8 +207,29 @@ export class TaskClaiming {
     }
 
     if (this.getAvailableCapacity()) {
+      const generalCapacity = this.getGeneralCapacity?.();
+      // With only the reserve left, only interactive tasks can be claimed. They are rare, so
+      // look for them every few seconds instead of on every poll.
+      const interactiveOnly = generalCapacity !== undefined && generalCapacity <= 0;
+      if (interactiveOnly) {
+        const now = Date.now();
+        if (
+          !this.interactiveProbeRequested &&
+          now - this.lastInteractiveProbe < INTERACTIVE_PROBE_INTERVAL
+        ) {
+          return asErr(FillPoolResult.NoAvailableWorkers);
+        }
+        this.interactiveProbeRequested = false;
+        this.lastInteractiveProbe = now;
+      }
+
       try {
         const opts: TaskClaimerOpts = {
+          generalCapacity,
+          interactiveOnly,
+          getRunningKeyShards: this.getRunningKeyShards,
+          lanes: this.claimLanes,
+          fairClaiming: this.fairClaiming,
           batches: this.getClaimingBatches(),
           claimOwnershipUntil: claimingOptions.claimOwnershipUntil,
           taskStore: this.taskStore,
@@ -194,6 +245,12 @@ export class TaskClaiming {
           taskPartitioner: this.taskPartitioner,
         };
         const result = await this.taskClaimer(opts);
+        // There may be more interactive tasks waiting than the reserve had room for, so look
+        // again on the next cycle instead of waiting out the interval. This ends by itself, when
+        // a probe finds nothing or the reserve is full.
+        if (interactiveOnly && result.docs.length > 0) {
+          this.interactiveProbeRequested = true;
+        }
         return asOk(result);
       } catch (err) {
         throw err;
