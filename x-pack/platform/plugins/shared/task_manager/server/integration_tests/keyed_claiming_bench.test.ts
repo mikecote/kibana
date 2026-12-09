@@ -606,6 +606,9 @@ describeBench('keyed claiming benchmark', () => {
     // The key limit holds with short tasks too, and the other work of the node is not held back
     expect(n(features['short keyed tasks'], 'max running')).toBeLessThanOrEqual(6);
     expect(features['short keyed tasks'].drained).toBe('true');
+    // A quiet node polls every 3s, which would let a key of 6 run 120 tasks a minute. A slot
+    // that frees up starts a claim cycle, at most every 500ms, which allows about 720.
+    expect(n(features['short keyed tasks'], 'keyed tasks/min')).toBeGreaterThanOrEqual(360);
     expect(features['short keyed tasks']['other tasks done after (s)']).not.toBe('timeout');
 
     // A batch takes one slot of its key, so more tasks than the limit are in progress
