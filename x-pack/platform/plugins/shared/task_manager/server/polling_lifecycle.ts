@@ -6,7 +6,7 @@
  */
 
 import type { Observable, Subscription } from 'rxjs';
-import { Subject, withLatestFrom, BehaviorSubject, combineLatest } from 'rxjs';
+import { Subject, withLatestFrom, BehaviorSubject, combineLatest, merge } from 'rxjs';
 import {
   distinctUntilChanged,
   startWith,
@@ -18,7 +18,7 @@ import {
 } from 'rxjs';
 import { pipe } from 'fp-ts/pipeable';
 import { map as mapOptional, none } from 'fp-ts/Option';
-import { tap } from 'rxjs';
+import { tap, isObservable } from 'rxjs';
 import type { UsageCounter } from '@kbn/usage-collection-plugin/server';
 import type { Logger, ExecutionContextStart } from '@kbn/core/server';
 import type { FakeRequestEnricher } from '@kbn/core-security-server';
@@ -55,8 +55,7 @@ import { intervalFromNow } from './lib/intervals';
 import type { ConcreteTaskInstance, TaskEventLogger } from './task';
 import { createTaskPoller, PollingError, PollingErrorType } from './polling';
 import { TaskPool, TaskPoolRunResult } from './task_pool';
-import type { TaskRunner } from './task_running';
-import { TaskManagerRunner } from './task_running';
+import { TaskManagerRunner, planBatches } from './task_running';
 import type { TaskStore } from './task_store';
 import type { ApiKeyStrategy } from './api_key_strategy';
 import { identifyEsError, isEsCannotExecuteScriptError } from './lib/identify_es_error';
@@ -296,6 +295,7 @@ export class TaskPollingLifecycle implements ITaskEventEmitter<TaskLifecycleEven
       logger,
       strategy: config.claim_strategy,
       capacity$: this.capacityConfiguration$,
+      reservedCapacity: config.interactive_reserved_capacity,
       definitions: this.definitions,
     });
     this.pool.load.subscribe(emitEvent);
@@ -314,6 +314,9 @@ export class TaskPollingLifecycle implements ITaskEventEmitter<TaskLifecycleEven
       definitions,
       logger: this.logger,
       getAvailableCapacity: (taskType?: string) => this.pool.availableCapacity(taskType),
+      getGeneralCapacity: () => this.pool.availableGeneralCapacity(),
+      getRunningKeyShards: () => this.pool.getRunningKeyShards(),
+      fairClaiming: config.fair_claiming,
       taskPartitioner,
       // Until the initial control-document read settles, the pause state is
       // unknown, so treat execution as paused. This ensures a node that
@@ -326,6 +329,8 @@ export class TaskPollingLifecycle implements ITaskEventEmitter<TaskLifecycleEven
     });
     // pipe taskClaiming events into the lifecycle event stream
     this.taskClaiming.events.subscribe(emitEvent);
+    // someone is waiting on a task: look for interactive tasks even if only the reserve is left
+    claimNudgeService?.claimNudge$.subscribe(() => this.taskClaiming.requestInteractiveProbe());
 
     // React to runtime pause/resume transitions: when execution is paused,
     // best-effort cancel the tasks that are already running so an overwhelmed
@@ -339,7 +344,11 @@ export class TaskPollingLifecycle implements ITaskEventEmitter<TaskLifecycleEven
       logger,
       initialPollInterval: pollInterval,
       pollInterval$: this.pollIntervalConfiguration$,
-      claimNudge$: claimNudgeService?.claimNudge$,
+      // A key at its limit has tasks waiting, so start one as soon as a slot frees up instead of
+      // waiting for the next poll, which can be several seconds away on a quiet node.
+      claimNudge$: merge(
+        ...[claimNudgeService?.claimNudge$, this.pool.keySlotFreed].filter(isObservable)
+      ),
       backpressure$: claimNudgeSuppressed$,
       // Claiming needs ES and SO, so skip cycles while they are unavailable instead of failing each one.
       // Pausing rather than stopping the poller keeps its poll interval backoff if their status flaps.
@@ -498,7 +507,7 @@ export class TaskPollingLifecycle implements ITaskEventEmitter<TaskLifecycleEven
       // wrap each task in a Task Runner
       this.createTaskRunnerForTask,
       // place tasks in the Task Pool
-      async (tasks: TaskRunner[]) => {
+      async (tasks: TaskManagerRunner[]) => {
         const { paused, pausedTaskTypes } = this.executionControlService.getState();
         // If a global pause landed after tasks were claimed in this cycle, don't
         // start any of them; they idle out via retryAt and are reclaimed once resumed.
@@ -526,7 +535,10 @@ export class TaskPollingLifecycle implements ITaskEventEmitter<TaskLifecycleEven
           }
         }
         // Wait for all the promises at once to speed up the polling cycle
-        const [result] = await Promise.all([this.pool.run(tasksToRun), ...removeTaskPromises]);
+        const [result] = await Promise.all([
+          this.pool.run(planBatches(tasksToRun, this.definitions)),
+          ...removeTaskPromises,
+        ]);
         // Emit the load after fetching tasks, giving us a good metric for evaluating how
         // busy Task manager tends to be in this Kibana instance
         this.emitEvent(asTaskManagerStatEvent('load', asOk(this.pool.usedCapacityPercentage)));

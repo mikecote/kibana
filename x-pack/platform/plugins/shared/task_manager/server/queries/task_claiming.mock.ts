@@ -25,6 +25,7 @@ export const taskClaimingMock = {
     const mocked = {
       claimAvailableTasks: jest.fn(),
       claimAvailableTasksIfCapacityIsAvailable: jest.fn(),
+      requestInteractiveProbe: jest.fn(),
       maxAttempts,
       taskManagerId,
       events,

@@ -9,6 +9,7 @@ import type { Logger } from '@kbn/core/server';
 import { isNullish } from 'utility-types';
 import { DEFAULT_CAPACITY } from '../config';
 import type { TaskDefinition } from '../task';
+import { TaskCost } from '../task';
 import type { TaskRunner } from '../task_running';
 import type { CapacityOpts, ICapacity } from './types';
 import { getCapacityInCost } from './utils';
@@ -16,9 +17,11 @@ import { getCapacityInCost } from './utils';
 export class CostCapacity implements ICapacity {
   private maxAllowedCost: number = DEFAULT_CAPACITY;
   private logger: Logger;
+  private reservedSlots: number;
 
   constructor(opts: CapacityOpts) {
     this.logger = opts.logger;
+    this.reservedSlots = opts.reservedCapacity ?? 0;
     opts.capacity$.subscribe((capacity) => {
       // Capacity config describes the number of normal-cost tasks that can be
       // run simulatenously. Multiple by the cost of a normal cost to determine
@@ -46,10 +49,42 @@ export class CostCapacity implements ICapacity {
   }
 
   /**
-   * Gets % of capacity in use
+   * The cost kept free for interactive tasks. It never takes the capacity below what an
+   * ExtraLarge task needs, or those could not run at all.
+   */
+  public get reservedCost(): number {
+    return Math.min(
+      this.reservedSlots * TaskCost.Normal,
+      Math.max(0, this.maxAllowedCost - TaskCost.ExtraLarge)
+    );
+  }
+
+  /**
+   * Gets % of capacity in use. A reserve that is idle doesn't count as capacity, so a node that
+   * is busy with everything but interactive tasks reads as fully used.
    */
   public usedCapacityPercentage(tasksInPool: Map<string, TaskRunner>) {
-    return this.capacity ? Math.round((this.usedCapacity(tasksInPool) * 100) / this.capacity) : 100;
+    const generalCapacity = this.capacity - this.reservedCost;
+    return generalCapacity > 0
+      ? Math.min(100, Math.round((this.usedCapacity(tasksInPool) * 100) / generalCapacity))
+      : 100;
+  }
+
+  /**
+   * Gets the capacity that tasks other than interactive ones may use: all of it, less the
+   * reserve and less what those tasks already use.
+   */
+  public availableGeneralCapacity(tasksInPool: Map<string, TaskRunner>): number {
+    let usedByGeneralTasks = 0;
+    let used = 0;
+    tasksInPool.forEach((task) => {
+      used += task.cost;
+      if (!task.isInteractive) usedByGeneralTasks += task.cost;
+    });
+    return Math.max(
+      0,
+      Math.min(this.capacity - this.reservedCost - usedByGeneralTasks, this.capacity - used)
+    );
   }
 
   /**
@@ -86,23 +121,31 @@ export class CostCapacity implements ICapacity {
 
   public determineTasksToRunBasedOnCapacity(
     tasks: TaskRunner[],
-    availableCapacity: number
+    availableCapacity: number,
+    availableGeneralCapacity: number = availableCapacity
   ): [TaskRunner[], TaskRunner[]] {
     const tasksToRun: TaskRunner[] = [];
     const leftOverTasks: TaskRunner[] = [];
 
     let capacityAccumulator = 0;
+    let generalCapacityAccumulator = 0;
     for (const task of tasks) {
       const taskCost = task.cost;
-      if (capacityAccumulator + taskCost <= availableCapacity) {
+      const interactive = task.isInteractive === true;
+      if (
+        capacityAccumulator + taskCost <= availableCapacity &&
+        (interactive || generalCapacityAccumulator + taskCost <= availableGeneralCapacity)
+      ) {
         tasksToRun.push(task);
         capacityAccumulator += taskCost;
+        if (!interactive) generalCapacityAccumulator += taskCost;
       } else {
         leftOverTasks.push(task);
         // Don't claim further tasks even if lower cost tasks are next.
         // It may be an extra large task and we need to make room for it
         // for the next claiming cycle
         capacityAccumulator = availableCapacity;
+        generalCapacityAccumulator = availableGeneralCapacity;
       }
     }
 

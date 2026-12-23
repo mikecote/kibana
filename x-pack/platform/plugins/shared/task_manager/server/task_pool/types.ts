@@ -17,15 +17,20 @@ export interface ICapacity {
     taskDefinition?: TaskDefinition | null
   ): number;
   usedCapacity(tasksInPool: Map<string, TaskRunner>): number;
+  /** The part of the available capacity that tasks other than interactive ones may use */
+  availableGeneralCapacity(tasksInPool: Map<string, TaskRunner>): number;
   usedCapacityPercentage(tasksInPool: Map<string, TaskRunner>): number;
   getUsedCapacityByType(tasksInPool: TaskRunner[], type: string): number;
   determineTasksToRunBasedOnCapacity(
     tasks: TaskRunner[],
-    availableCapacity: number
+    availableCapacity: number,
+    availableGeneralCapacity?: number
   ): [TaskRunner[], TaskRunner[]];
 }
 
 export interface CapacityOpts {
   capacity$: Observable<number>;
+  /** Normal-cost task slots to keep free for interactive tasks, 0 (the default) for none */
+  reservedCapacity?: number;
   logger: Logger;
 }

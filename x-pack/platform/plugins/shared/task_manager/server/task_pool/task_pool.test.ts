@@ -516,6 +516,62 @@ describe('TaskPool', () => {
     });
   });
 
+  describe('keySlotFreed', () => {
+    const shard = (id: string, shardLimit: number) => ({ id, key: id, partition: 1, shardLimit });
+
+    test('emits when a task finishes while its shard was at its limit, and only then', async () => {
+      const pool = new TaskPool({
+        capacity$: of(10),
+        definitions,
+        logger,
+        strategy: CLAIM_STRATEGY_MGET,
+      });
+      const freed = jest.fn();
+      pool.keySlotFreed.subscribe(freed);
+
+      const finish = [resolvable(), resolvable(), resolvable()];
+      const run = (i: number) => async () => {
+        await finish[i];
+        return asOk({ state: {} });
+      };
+      await pool.run([
+        { ...mockTask({ keyShard: shard('full#1', 2), run: run(0) }) },
+        { ...mockTask({ keyShard: shard('full#1', 2), run: run(1) }) },
+        { ...mockTask({ keyShard: shard('roomy#1', 5), run: run(2) }) },
+      ]);
+      expect(pool.getRunningKeyShards().get('full#1')?.count).toBe(2);
+
+      // the shard with room had nothing waiting on it
+      finish[2].resolve();
+      await sleep(0);
+      expect(freed).not.toHaveBeenCalled();
+
+      // the full shard lets another task start
+      finish[0].resolve();
+      await sleep(0);
+      expect(freed).toHaveBeenCalledTimes(1);
+
+      // and has room again, so the next one to finish frees nothing that was held back
+      finish[1].resolve();
+      await sleep(0);
+      expect(freed).toHaveBeenCalledTimes(1);
+    });
+
+    test('does not emit for tasks without a concurrency key', async () => {
+      const pool = new TaskPool({
+        capacity$: of(10),
+        definitions,
+        logger,
+        strategy: CLAIM_STRATEGY_MGET,
+      });
+      const freed = jest.fn();
+      pool.keySlotFreed.subscribe(freed);
+      await pool.run([{ ...mockTask() }, { ...mockTask() }]);
+      await sleep(10);
+      expect(freed).not.toHaveBeenCalled();
+    });
+  });
+
   describe('cancelRunningTasksByTypes', () => {
     test('cancels only tasks matching the given types', async () => {
       const pool = new TaskPool({

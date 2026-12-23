@@ -345,9 +345,9 @@ describe('TaskClaiming', () => {
       const searches = store.msearch.mock.calls.flatMap(([calls]) => calls ?? []);
       expect(searches.length).toBeGreaterThan(0);
       for (const search of searches) {
-        expect(search.query?.bool?.must_not).toEqual([
-          { ids: { values: ['task:held-1', 'task:held-2'] } },
-        ]);
+        expect(search.query?.bool?.must_not).toContainEqual({
+          ids: { values: ['task:held-1', 'task:held-2'] },
+        });
       }
     });
 
@@ -365,7 +365,7 @@ describe('TaskClaiming', () => {
       const searches = store.msearch.mock.calls.flatMap(([calls]) => calls ?? []);
       expect(searches.length).toBeGreaterThan(0);
       for (const search of searches) {
-        expect(search.query?.bool?.must_not).toBeUndefined();
+        expect(JSON.stringify(search.query?.bool?.must_not)).not.toContain('"ids"');
       }
     });
 
@@ -2594,6 +2594,19 @@ describe('TaskClaiming', () => {
                 },
               },
             ],
+            "must_not": Array [
+              Object {
+                "bool": Object {
+                  "must": Array [
+                    Object {
+                      "exists": Object {
+                        "field": "task.concurrency.key",
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
           },
         }
       `);
@@ -2753,6 +2766,19 @@ describe('TaskClaiming', () => {
                     Object {
                       "term": Object {
                         "task.status": "unrecognized",
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            "must_not": Array [
+              Object {
+                "bool": Object {
+                  "must": Array [
+                    Object {
+                      "exists": Object {
+                        "field": "task.concurrency.key",
                       },
                     },
                   ],

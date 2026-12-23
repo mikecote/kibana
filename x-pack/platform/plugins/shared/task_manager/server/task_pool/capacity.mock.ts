@@ -11,6 +11,7 @@ const createCapacityMock = () => {
       getUsedCapacityByType: jest.fn(),
       usedCapacityPercentage: jest.fn(),
       usedCapacity: jest.fn(),
+      availableGeneralCapacity: jest.fn(),
       capacity: jest.fn(),
     };
   });

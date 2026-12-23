@@ -18,11 +18,13 @@ import { safeJsonStringify } from '@kbn/std';
 import type { Logger } from '@kbn/core/server';
 import type { TaskRunner } from '../task_running';
 import { isTaskSavedObjectNotFoundError } from '../lib/is_task_not_found_error';
+import { getExecutionId } from '../lib/get_execution_id';
 import type { TaskManagerStat } from '../task_events';
 import type { ICapacity } from './types';
 import { CLAIM_STRATEGY_MGET } from '../config';
 import { CostCapacity } from './cost_capacity';
 import type { TaskTypeDictionary } from '../task_type_dictionary';
+import type { KeyShardUsage } from '../task_claimers/lib/select_claim_candidates';
 
 // Tasks can reject with non-`Error` values (plain objects, ES responses,
 // `undefined`); serialize them so we never log `[object Object]` or `undefined`.
@@ -46,6 +48,8 @@ const getErrorMessage = (error: unknown): string => {
 
 interface TaskPoolOpts {
   capacity$: Observable<number>;
+  /** Normal-cost task slots to keep free for interactive tasks. Defaults to none. */
+  reservedCapacity?: number;
   definitions: TaskTypeDictionary;
   logger: Logger;
   strategy: string;
@@ -71,6 +75,7 @@ export class TaskPool {
   private tasksInPool = new Map<string, TaskRunner>();
   private logger: Logger;
   private load$ = new Subject<TaskManagerStat>();
+  private keySlotFreed$ = new Subject<void>();
   private definitions: TaskTypeDictionary;
   private capacityCalculator: ICapacity;
 
@@ -90,6 +95,7 @@ export class TaskPool {
       case CLAIM_STRATEGY_MGET:
         this.capacityCalculator = new CostCapacity({
           capacity$: opts.capacity$,
+          reservedCapacity: opts.reservedCapacity,
           logger: this.logger,
         });
         break;
@@ -97,9 +103,18 @@ export class TaskPool {
       default:
         this.capacityCalculator = new CostCapacity({
           capacity$: opts.capacity$,
+          reservedCapacity: opts.reservedCapacity,
           logger: this.logger,
         });
     }
+  }
+
+  /**
+   * Emits when a task of a concurrency key finishes while its shard on this node was at its
+   * limit: the key has tasks waiting that couldn't start, and can now start one.
+   */
+  public get keySlotFreed(): Observable<void> {
+    return this.keySlotFreed$.asObservable();
   }
 
   public get load(): Observable<TaskManagerStat> {
@@ -110,7 +125,28 @@ export class TaskPool {
    * Gets the IDs of current tasks in pool
    */
   public getCurrentTasksInPool(): string[] {
-    return Array.from(this.tasksInPool.keys());
+    // a batch runs several tasks under one entry, name each of them like a task of its own
+    return Array.from(this.tasksInPool.entries()).flatMap(([executionId, runner]) =>
+      runner.memberIds ? runner.memberIds.map((id) => `${id}::${executionId}`) : [executionId]
+    );
+  }
+
+  /**
+   * Gets how many tasks of each concurrency key shard are running in this pool, by shard id.
+   */
+  public getRunningKeyShards(): Map<string, KeyShardUsage> {
+    const shards = new Map<string, KeyShardUsage>();
+    for (const task of this.tasksInPool.values()) {
+      const { keyShard } = task;
+      if (!keyShard) continue;
+      const usage = shards.get(keyShard.id);
+      if (usage) {
+        usage.count++;
+      } else {
+        shards.set(keyShard.id, { ...keyShard, count: 1 });
+      }
+    }
+    return shards;
   }
 
   /**
@@ -143,6 +179,15 @@ export class TaskPool {
   }
 
   /**
+   * Gets how much capacity is currently available to tasks other than interactive ones. The
+   * rest is reserved for interactive tasks.
+   */
+  public availableGeneralCapacity() {
+    this.cancelExpiredTasks();
+    return this.capacityCalculator.availableGeneralCapacity(this.tasksInPool);
+  }
+
+  /**
    * Gets how much capacity is currently in use by each type.
    */
   public getUsedCapacityByType(type: string) {
@@ -163,17 +208,20 @@ export class TaskPool {
     const availableCapacity = this.availableCapacity();
     const [tasksToRun, leftOverTasks] = this.capacityCalculator.determineTasksToRunBasedOnCapacity(
       tasks,
-      availableCapacity
+      availableCapacity,
+      this.capacityCalculator.availableGeneralCapacity(this.tasksInPool)
     );
 
     if (tasksToRun.length) {
+      const runningExecutionIds = this.getCurrentTasksInPool();
+      const runningTaskIds = new Set(runningExecutionIds.map(getExecutionId));
       await Promise.all(
         tasksToRun
-          .filter(
-            (taskRunner) =>
-              !Array.from(this.tasksInPool.keys()).some((executionId: string) =>
-                taskRunner.isSameTask(executionId)
-              )
+          .filter((taskRunner) =>
+            // a batch has too many tasks to ask about each running execution
+            taskRunner.memberIds
+              ? !taskRunner.memberIds.some((id) => runningTaskIds.has(id))
+              : !runningExecutionIds.some((executionId) => taskRunner.isSameTask(executionId))
           )
           .map(async (taskRunner) => {
             // We use taskRunner.taskExecutionId instead of taskRunner.id as key for the task pool map because
@@ -249,7 +297,13 @@ export class TaskPool {
         }
       })
       .then(() => {
+        const { keyShard } = taskRunner;
+        const shardWasFull =
+          keyShard != null &&
+          Array.from(this.tasksInPool.values()).filter((task) => task.keyShard?.id === keyShard.id)
+            .length >= keyShard.shardLimit;
         this.tasksInPool.delete(taskRunner.taskExecutionId);
+        if (shardWasFull) this.keySlotFreed$.next();
       })
       .catch(() => {});
   }

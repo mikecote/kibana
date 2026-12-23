@@ -38,6 +38,11 @@ import { asTaskClaimEvent, startTaskTimer } from '../task_events';
 import { shouldBeOneOf, mustBeAllOf, filterDownBy, matchesClauses } from '../queries/query_clauses';
 
 import {
+  interactiveTasks,
+  keyedTasksOnlyOnPartitions,
+  tasksNotOfGroups,
+  tasksOfFullKeyShards,
+  tasksOfGroups,
   IdleTaskWithExpiredRunAt,
   InactiveTasks,
   RunningOrClaimingTaskWithExpiredRetryAt,
@@ -49,13 +54,17 @@ import {
   tasksNotWithIds,
 } from '../queries/mark_available_tasks_as_claimed';
 
-import type { TaskStore, SearchOpts } from '../task_store';
+import type { TaskStore, SearchOpts, ClaimCandidateSearchResult } from '../task_store';
 import { isOk, asOk } from '../lib/result_type';
 import { isUnreadableTaskError } from '../lib/errors';
 import { selectTasksByCapacity } from './lib/task_selector_by_capacity';
-import { getTaskCost } from './lib/get_task_cost';
 import type { TaskPartitioner } from '../lib/task_partitioner';
 import { getRetryAt } from '../lib/get_retry_at';
+import { getInteractiveTaskTypes } from '../lib/get_effective_priority';
+import { selectClaimCandidates } from './lib/select_claim_candidates';
+import type { KeyShardUsage } from './lib/select_claim_candidates';
+import type { ClaimLanes, SearchSummary } from './lib/claim_lanes';
+import { BATCH_LANE_MAX_DOCS, MAX_GROUP_LANES } from './lib/claim_lanes';
 
 interface OwnershipClaimingOpts {
   claimOwnershipUntil: Date;
@@ -70,7 +79,15 @@ interface OwnershipClaimingOpts {
   taskMaxAttempts: Record<string, number>;
   taskPartitioner: TaskPartitioner;
   logger: Logger;
+  interactiveOnly: boolean;
+  runningKeyShards: Map<string, KeyShardUsage>;
+  lanes?: ClaimLanes;
+  fairClaiming: boolean;
 }
+
+// Most concurrency key shards to leave out of a search by name. A node can't have more shards
+// running than it has capacity, so this is only a safety net.
+const MAX_FULL_KEY_SHARDS_IN_QUERY = 50;
 
 const SIZE_MULTIPLIER_FOR_TASK_FETCH = 4;
 
@@ -107,26 +124,50 @@ async function claimAvailableTasks(opts: TaskClaimerOpts): Promise<ClaimOwnershi
   const { definitions, excludedTaskTypes, excludedTaskIds = [], taskMaxAttempts } = opts;
   const logger = createWrappedLogger({ logger: opts.logger, tags: [claimAvailableTasksMget.name] });
   const initialCapacity = getCapacity();
+  const generalCapacity = Math.min(opts.generalCapacity ?? initialCapacity, initialCapacity);
+  const runningKeyShards = opts.getRunningKeyShards?.() ?? new Map<string, KeyShardUsage>();
+  const { lanes, fairClaiming = false } = opts;
   const stopTaskTimer = startTaskTimer();
 
   // get a list of candidate tasks to claim, with their version info
-  const { docs, versionMap } = await searchAvailableTasks({
-    definitions,
-    taskTypes: new Set(definitions.getAllTypes()),
-    excludedTaskTypePatterns: excludedTaskTypes,
-    excludedTaskIds,
-    taskStore,
-    events$,
-    claimOwnershipUntil,
-    getCapacity,
-    // set size to accommodate the possibility of retrieving all
-    // tasks with the smallest cost, with a size multipler to account
-    // for possible conflicts
-    size: initialCapacity * TaskCost.Tiny * SIZE_MULTIPLIER_FOR_TASK_FETCH,
-    taskMaxAttempts,
-    taskPartitioner,
-    logger,
-  });
+  const { docs, versionMap, searches, mainSearchIndex, laneSearchGroups, batchSearchIndex } =
+    await searchAvailableTasks({
+      definitions,
+      taskTypes: new Set(definitions.getAllTypes()),
+      excludedTaskTypePatterns: excludedTaskTypes,
+      excludedTaskIds,
+      taskStore,
+      events$,
+      claimOwnershipUntil,
+      getCapacity,
+      // set size to accommodate the possibility of retrieving all
+      // tasks with the smallest cost, with a size multipler to account
+      // for possible conflicts
+      size: initialCapacity * TaskCost.Tiny * SIZE_MULTIPLIER_FOR_TASK_FETCH,
+      taskMaxAttempts,
+      taskPartitioner,
+      logger,
+      interactiveOnly: opts.interactiveOnly ?? false,
+      runningKeyShards,
+      lanes,
+      fairClaiming,
+    });
+
+  // decide what to search on its own next cycle (only the full search says anything about that)
+  if (lanes && !opts.interactiveOnly) {
+    const groupLaneSummaries = new Map<string, SearchSummary>();
+    laneSearchGroups.forEach((group, i) => {
+      const search = searches[i];
+      if (search) groupLaneSummaries.set(group, search);
+    });
+    lanes.update({
+      main: mainSearchIndex != null ? searches[mainSearchIndex] : undefined,
+      groupLanes: groupLaneSummaries,
+      batchLane: batchSearchIndex != null ? searches[batchSearchIndex] : undefined,
+      isBatchType: (taskType) => definitions.get(taskType)?.batch != null,
+      fair: fairClaiming,
+    });
+  }
 
   if (docs.length === 0)
     return {
@@ -165,22 +206,16 @@ async function claimAvailableTasks(opts: TaskClaimerOpts): Promise<ClaimOwnershi
   // apply limited concurrency limits (TODO: can currently starve other tasks)
   const candidateTasks = selectTasksByCapacity({ definitions, tasks: currentTasks, batches });
 
-  // apply capacity constraint to candidate tasks
-  const tasksToRun: TaskClaimCandidate[] = [];
-  const leftOverTasks: TaskClaimCandidate[] = [];
+  // apply capacity, interactive reserve, concurrency key limits and fairness to candidate tasks
   const tasksWithMalformedData: TaskClaimCandidate[] = [];
-
-  let capacityAccumulator = 0;
-  for (const task of candidateTasks) {
-    const taskCost = getTaskCost(task, definitions);
-    if (capacityAccumulator + taskCost <= initialCapacity) {
-      tasksToRun.push(task);
-      capacityAccumulator += taskCost;
-    } else {
-      leftOverTasks.push(task);
-      capacityAccumulator = initialCapacity;
-    }
-  }
+  const { tasksToRun, leftOverTasks, limitedTasks } = selectClaimCandidates({
+    tasks: candidateTasks,
+    definitions,
+    capacity: initialCapacity,
+    generalCapacity,
+    runningKeyShards,
+    fairness: fairClaiming ? lanes : undefined,
+  });
 
   // build the updated task objects we'll claim
   const now = new Date();
@@ -279,6 +314,7 @@ async function claimAvailableTasks(opts: TaskClaimerOpts): Promise<ClaimOwnershi
       tasksLeftUnclaimed: leftOverTasks.length,
       tasksErrors: bulkUpdateErrors + bulkGetErrors + tasksWithMalformedData.length,
       staleTasks: staleTasks.length,
+      ...(limitedTasks.length > 0 ? { tasksLimited: limitedTasks.length } : {}),
     },
     docs: fullTasksToRun,
     timing: stopTaskTimer(),
@@ -336,6 +372,14 @@ async function markUnreadableTasksAsFailed({
 interface SearchAvailableTasksResponse {
   docs: TaskClaimCandidate[];
   versionMap: Map<string, ConcreteTaskInstanceVersion>;
+  /** What each search returned, in the order the searches were sent */
+  searches: ClaimCandidateSearchResult[];
+  /** Index of the search for all tasks that aren't in a lane, if there was one */
+  mainSearchIndex?: number;
+  /** Index of the search for the task types that allow batches and have a lot of tasks waiting */
+  batchSearchIndex?: number;
+  /** The groups the first searches are for, one lane each */
+  laneSearchGroups: string[];
 }
 
 let lastPartitionWarningLog: number | undefined;
@@ -351,6 +395,10 @@ async function searchAvailableTasks({
   size,
   taskPartitioner,
   logger,
+  interactiveOnly,
+  runningKeyShards,
+  lanes,
+  fairClaiming,
 }: OwnershipClaimingOpts): Promise<SearchAvailableTasksResponse> {
   const excludedTaskTypes = new Set(getExcludedTaskTypes(definitions, excludedTaskTypePatterns));
   const claimPartitions = buildClaimPartitions({
@@ -380,17 +428,23 @@ async function searchAvailableTasks({
 
   const sort: NonNullable<SearchOpts['sort']> = getClaimSort(definitions);
   const notExcludedById = excludedTaskIds.length ? tasksNotWithIds(excludedTaskIds) : undefined;
-  const searches: SearchOpts[] = [];
 
-  // not handling removed types yet
+  // Tasks with a concurrency key are claimed only where this node is their partition's designated
+  // owner, and only while their shard on this node has room left.
+  const fullKeyShards = [...runningKeyShards.values()]
+    .filter(({ count, shardLimit }) => count >= shardLimit)
+    .slice(0, MAX_FULL_KEY_SHARDS_IN_QUERY);
+  const keyedTaskClauses = [
+    keyedTasksOnlyOnPartitions(partitions.length ? taskPartitioner.getDesignatedPartitions() : []),
+    fullKeyShards.length ? tasksOfFullKeyShards(fullKeyShards) : undefined,
+  ];
 
-  // add search for unlimited types
-  if (claimPartitions.unlimitedTypes.length > 0) {
-    const queryForUnlimitedTasks = mustBeAllOf(
+  const baseQuery = (types: string[]) =>
+    mustBeAllOf(
       // Task must be enabled
       EnabledTask,
       // a task type that's not excluded (may be removed or not)
-      OneOfTaskTypes('task.taskType', claimPartitions.unlimitedTypes),
+      OneOfTaskTypes('task.taskType', types),
       // Either a task with idle status and runAt <= now or
       // status running or claiming with a retryAt <= now.
       shouldBeOneOf(IdleTaskWithExpiredRunAt, RunningOrClaimingTaskWithExpiredRetryAt),
@@ -398,14 +452,108 @@ async function searchAvailableTasks({
       RecognizedTask
     );
 
-    const queryUnlimitedTasks = matchesClauses(
-      queryForUnlimitedTasks,
-      filterDownBy(InactiveTasks),
-      partitions.length ? tasksWithPartitions(partitions) : undefined,
-      notExcludedById
+  const searches: SearchOpts[] = [];
+
+  // not handling removed types yet
+
+  if (interactiveOnly) {
+    // The general capacity is used up, so look only for the tasks that may use the reserve
+    const types = [
+      ...claimPartitions.unlimitedTypes,
+      ...[...claimPartitions.limitedTypes.keys()].flatMap((key) => key.split(',')),
+    ];
+    if (types.length > 0) {
+      searches.push({
+        query: matchesClauses(
+          baseQuery(types),
+          filterDownBy(InactiveTasks),
+          partitions.length ? tasksWithPartitions(partitions) : undefined,
+          interactiveTasks(getInteractiveTaskTypes(definitions)),
+          ...keyedTaskClauses,
+          notExcludedById
+        ),
+        sort,
+        size,
+        seq_no_primary_term: true,
+      });
+    }
+    return await runSearches(taskStore, searches, { laneSearchGroups: [] });
+  }
+
+  // Task types that allow batches and have more tasks waiting than the main search shows are
+  // searched on their own, with room for the tasks of all the batches this node can run
+  const batchTypes = lanes
+    ? lanes
+        .getBatchLaneTypes()
+        .filter((type) => claimPartitions.unlimitedTypes.includes(type) && definitions.get(type))
+    : [];
+  const otherTypes = claimPartitions.unlimitedTypes.filter((type) => !batchTypes.includes(type));
+
+  // Groups with a big backlog get a search of their own, so they can't hide the other groups
+  const laneGroups = lanes ? lanes.getGroupLanes().slice(0, MAX_GROUP_LANES) : [];
+  const laneSearchGroups: string[] = [];
+  if (otherTypes.length > 0) {
+    for (const group of laneGroups) {
+      laneSearchGroups.push(group);
+      searches.push({
+        query: matchesClauses(
+          baseQuery(otherTypes),
+          filterDownBy(InactiveTasks),
+          partitions.length ? tasksWithPartitions(partitions) : undefined,
+          tasksOfGroups([group]),
+          ...keyedTaskClauses,
+          notExcludedById
+        ),
+        sort,
+        size,
+        seq_no_primary_term: true,
+      });
+    }
+  }
+
+  let batchSearchIndex: number | undefined;
+  if (batchTypes.length > 0) {
+    batchSearchIndex = searches.length;
+    const slots = batchTypes.map((type) => {
+      const batch = definitions.get(type)!.batch!;
+      return {
+        maxSize: batch.maxSize,
+        cost: batch.cost ?? definitions.get(type)!.cost,
+      };
+    });
+    const batchSlotsAvailable = Math.floor(
+      getCapacity() / Math.min(...slots.map((slot) => slot.cost))
     );
     searches.push({
-      query: queryUnlimitedTasks,
+      query: matchesClauses(
+        baseQuery(batchTypes),
+        filterDownBy(InactiveTasks),
+        partitions.length ? tasksWithPartitions(partitions) : undefined,
+        ...keyedTaskClauses,
+        notExcludedById
+      ),
+      sort,
+      size: Math.min(
+        BATCH_LANE_MAX_DOCS,
+        Math.max(size, batchSlotsAvailable * Math.max(...slots.map((slot) => slot.maxSize)))
+      ),
+      seq_no_primary_term: true,
+    });
+  }
+
+  // add search for unlimited types
+  let mainSearchIndex: number | undefined;
+  if (otherTypes.length > 0) {
+    mainSearchIndex = searches.length;
+    searches.push({
+      query: matchesClauses(
+        baseQuery(otherTypes),
+        filterDownBy(InactiveTasks),
+        partitions.length ? tasksWithPartitions(partitions) : undefined,
+        laneSearchGroups.length ? tasksNotOfGroups(laneSearchGroups) : undefined,
+        ...keyedTaskClauses,
+        notExcludedById
+      ),
       sort, // note: we could optimize this to not sort on priority, for this case
       size,
       seq_no_primary_term: true,
@@ -414,33 +562,45 @@ async function searchAvailableTasks({
 
   // add searches for limited types
   for (const [types, capacity] of claimPartitions.limitedTypes) {
-    const queryForLimitedTasks = mustBeAllOf(
-      // Task must be enabled
-      EnabledTask,
-      // Specific task type
-      OneOfTaskTypes('task.taskType', types.split(',')),
-      // Either a task with idle status and runAt <= now or
-      // status running or claiming with a retryAt <= now.
-      shouldBeOneOf(IdleTaskWithExpiredRunAt, RunningOrClaimingTaskWithExpiredRetryAt),
-      // must have a status that isn't 'unrecognized'
-      RecognizedTask
-    );
-
-    const query = matchesClauses(
-      queryForLimitedTasks,
-      filterDownBy(InactiveTasks),
-      partitions.length ? tasksWithPartitions(partitions) : undefined,
-      notExcludedById
-    );
     searches.push({
-      query,
+      query: matchesClauses(
+        baseQuery(types.split(',')),
+        filterDownBy(InactiveTasks),
+        partitions.length ? tasksWithPartitions(partitions) : undefined,
+        ...keyedTaskClauses,
+        notExcludedById
+      ),
       sort,
       size: capacity * SIZE_MULTIPLIER_FOR_TASK_FETCH,
       seq_no_primary_term: true,
     });
   }
 
-  return await taskStore.msearch(searches);
+  return await runSearches(taskStore, searches, {
+    mainSearchIndex,
+    batchSearchIndex,
+    laneSearchGroups,
+  });
+}
+
+async function runSearches(
+  taskStore: TaskStore,
+  searches: SearchOpts[],
+  indices: {
+    mainSearchIndex?: number;
+    batchSearchIndex?: number;
+    laneSearchGroups: string[];
+  }
+): Promise<SearchAvailableTasksResponse> {
+  if (searches.length === 0) {
+    return { docs: [], versionMap: new Map(), searches: [], laneSearchGroups: [] };
+  }
+  const result = await taskStore.msearch(searches);
+  return {
+    ...result,
+    searches: result.searches ?? [{ docs: result.docs, total: result.docs.length, took: 0 }],
+    ...indices,
+  };
 }
 
 interface ClaimPartitions {

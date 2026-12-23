@@ -123,6 +123,21 @@ export const taskMappings: SavedObjectsTypeMappingDefinition = {
         },
       },
     },
+    fairnessKey: {
+      type: 'keyword',
+      ignore_above: 1024,
+    },
+    concurrency: {
+      properties: {
+        key: {
+          type: 'keyword',
+          ignore_above: 1024,
+        },
+        limit: {
+          type: 'integer',
+        },
+      },
+    },
   },
 };
 

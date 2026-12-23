@@ -269,6 +269,29 @@ export type TaskRunCreatorFunction = (
 ) => CancellableTask<RunContext['taskInstance']>;
 
 /**
+ * Passed to the runner of a batch: the run context of every task in the batch, in the same shape
+ * a runner of a single task gets. `signal` aborts when the batch is cancelled, for example
+ * because it timed out.
+ */
+export interface BatchRunContext {
+  tasks: RunContext[];
+  signal: AbortSignal;
+}
+
+/**
+ * What a batch run returns: the result of each task by task id. A task that is missing fails,
+ * and the run throwing fails every task in the batch, the same as a failing run of a single task.
+ */
+export type BatchRunResults = Record<string, AnyRunResult>;
+
+export interface CancellableBatchTask {
+  run: () => Promise<BatchRunResults>;
+  cancel?: () => Promise<void>;
+}
+
+export type BatchTaskRunCreatorFunction = (context: BatchRunContext) => CancellableBatchTask;
+
+/**
  * Reserved for tasks that run as the service account that scheduled them.
  */
 const TASK_IDENTITY_WORKLOAD_TYPE = 'task_identity';
@@ -295,6 +318,17 @@ export const taskDefinitionSchema = schema.object(
      * Cost to run this task type. Defaults to "Normal".
      */
     cost: schema.number({ defaultValue: TaskCost.Normal }),
+    /**
+     * Lets tasks of this type run together, up to `maxSize` in one run of `createBatchTaskRunner`.
+     * A batch uses `cost` (defaults to the cost of the task type) of the node's capacity, however
+     * many tasks it has, so a cheap batch raises how many tasks a node runs.
+     */
+    batch: schema.maybe(
+      schema.object({
+        maxSize: schema.number({ min: 2, max: 1000 }),
+        cost: schema.maybe(schema.number()),
+      })
+    ),
     /**
      * An optional more detailed description of what this task does.
      */
@@ -409,6 +443,10 @@ export type TaskDefinition = Omit<
    * and an optional cancel function which cancels the task.
    */
   createTaskRunner: TaskRunCreatorFunction;
+  /**
+   * Runs several tasks of this type at once. Required when `batch` is set.
+   */
+  createBatchTaskRunner?: BatchTaskRunCreatorFunction;
   stateSchemaByVersion?: Record<
     number,
     {
@@ -652,6 +690,21 @@ export interface TaskInstance {
   cost?: TaskCost;
 
   /**
+   * Groups tasks for fair claiming. When several groups compete for capacity, each gets an equal
+   * share. Defaults to the concurrency key, then to the task type.
+   */
+  fairnessKey?: string;
+
+  /**
+   * Cluster-wide limit on how many runs of tasks sharing `key` go on at once, across all Kibana
+   * nodes. A batch is one run however many tasks it has, so for a task type that allows batches
+   * up to `limit` x `batch.maxSize` tasks of a key can be in progress. Immutable per key: every
+   * task of a key must be scheduled with the same limit. The limit can briefly be exceeded while
+   * nodes join or leave.
+   */
+  concurrency?: TaskConcurrency;
+
+  /**
    * Runs the task as the service account bound to this workload, instead of with an API key. The
    * task type's `runAs` definition must list `workloadType`. Only read when the task is created,
    * where it is stored as the task's `credential`; the batch `request` doesn't apply to it.
@@ -664,6 +717,11 @@ export interface TaskInstance {
  * and marked as a breaking change, ideally nutil then all usage of `interval` will be
  * replaced with use of `schedule`
  */
+export interface TaskConcurrency {
+  key: string;
+  limit: number;
+}
+
 export interface TaskInstanceWithDeprecatedFields extends TaskInstance {
   /**
    * An interval in minutes (e.g. '5m'). If specified, this is a recurring task.

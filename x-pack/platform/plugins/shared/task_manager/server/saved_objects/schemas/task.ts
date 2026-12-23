@@ -164,3 +164,13 @@ export const taskSchemaV14 = taskSchemaV13.extends({
   ),
   encryptedCredential: schema.maybe(schema.string()),
 });
+
+export const taskSchemaV15 = taskSchemaV14.extends({
+  fairnessKey: schema.maybe(schema.string({ maxLength: 512 })),
+  concurrency: schema.maybe(
+    schema.object({
+      key: schema.string({ maxLength: 512 }),
+      limit: schema.number({ min: 1 }),
+    })
+  ),
+});

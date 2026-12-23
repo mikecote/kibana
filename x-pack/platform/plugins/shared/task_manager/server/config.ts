@@ -239,6 +239,10 @@ export const configSchema = schema.object(
       })
     ),
     claim_strategy: schema.string({ defaultValue: CLAIM_STRATEGY_MGET }),
+    /* Number of normal-cost task slots of `capacity` kept free for user-interactive tasks. Defaults to 0, no reserve. */
+    interactive_reserved_capacity: schema.maybe(schema.number({ min: 0, max: MAX_CAPACITY })),
+    /* Claim an equal share of capacity for each task group (fairness key, concurrency key or task type) instead of oldest first. Defaults to false. */
+    fair_claiming: schema.maybe(schema.boolean()),
     request_timeouts: requestTimeoutsConfig,
     auto_calculate_default_ech_capacity: schema.boolean({ defaultValue: false }),
   },
